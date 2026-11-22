@@ -18,6 +18,7 @@ import std.path;
 import std.process;
 import std.regex;
 import std.stdio;
+import transferstatus : signalLocalChange;
 import std.string;
 import std.conv;
 import core.sync.mutex;
@@ -206,6 +207,8 @@ class MonitorBackgroundWorker {
 			// Only inotify descriptor readiness should wake the caller for local
 			// filesystem processing.
 			if (FD_ISSET(fd, &fds)) {
+				// Fork: publishable even while the main thread is in a long pass
+				signalLocalChange();
 				callerTid.send(1);
 
 				// Wait for the caller to acknowledge whether monitoring should continue.

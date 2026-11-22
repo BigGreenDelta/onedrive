@@ -1825,6 +1825,9 @@ class SyncEngine {
 				long nrChanges = deltaChanges["value"].array.length;
 				int changeCount = 0;
 
+				// Fork: a full scan can page /delta for most of an hour; show local changes saved meanwhile
+				publishLocalChangeSignal();
+
 				if (appConfig.verbosityCount == 0) {
 					// Dynamic output for a non-verbose run so that the user knows something is happening
 					if (!appConfig.suppressLoggingOutput) {

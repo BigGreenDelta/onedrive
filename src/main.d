@@ -248,7 +248,7 @@ void writeMonitorStatusFile() {
 		"transfers": JSONValue([
 			"uploads_pending": JSONValue(uploadsPending),
 			"downloads_pending": JSONValue(downloadsPending),
-			"local_changes_pending": JSONValue(localChangesPending),
+			"local_changes_pending": JSONValue(localChangesPendingNow()),
 			"upload_failures_unresolved": JSONValue(syncEngineInstance is null ? 0L : cast(long)syncEngineInstance.fileUploadFailures.length),
 			"download_failures_unresolved": JSONValue(syncEngineInstance is null ? 0L : cast(long)syncEngineInstance.fileDownloadFailures.length)
 		]),
@@ -2541,6 +2541,9 @@ void captureInotifyEvents(string invocationSource) {
 	// including effects produced by parallel file-download workers, before the
 	// corresponding inotify queue is read.
 	syncEngineInstance.publishExpectedLocalEffects();
+
+	// Fork: changes the worker signalled while the main thread was busy join this batch
+	consumeLocalChangeSignal();
 
 	SysTime functionStartTime;
 	string logKey;
