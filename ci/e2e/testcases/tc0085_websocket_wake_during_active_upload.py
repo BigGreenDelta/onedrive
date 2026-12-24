@@ -16,8 +16,8 @@ class TestCase0085WebSocketWakeDuringActiveUpload(MonitorModeTestCaseBase):
     case_id = "0085"
     name = "websocket remote wake during active upload"
     description = (
-        "Validate that a WebSocket remote wake received while an inotify upload worker "
-        "is active is preserved and consumed promptly after the worker becomes idle"
+        "Validate that a WebSocket remote wake during an active upload is consumed promptly "
+        "and that a subsequent idle local save still wakes the monitor"
     )
 
     MONITOR_INTERVAL = 300
@@ -56,7 +56,9 @@ class TestCase0085WebSocketWakeDuringActiveUpload(MonitorModeTestCaseBase):
         app_logs = log_dir / "app-logs"
         large_rel = f"{root_name}/active-upload.bin"
         remote_rel = f"{root_name}/remote-during-upload.txt"
+        follow_up_rel = f"{root_name}/local-after-remote.txt"
         remote_content = "TC0085 remote change while another monitor worker is uploading\n"
+        follow_up_content = "TC0085 local save after the WebSocket-triggered reconciliation\n"
         large_file = monitor_root / large_rel
         remote_local = monitor_root / remote_rel
         metadata_file = state_dir / "metadata.txt"
@@ -220,6 +222,30 @@ class TestCase0085WebSocketWakeDuringActiveUpload(MonitorModeTestCaseBase):
                     failure = "Remote change was not handled before the scheduled monitor interval"
                 elif details["upload_max_progress_percent"] < 100.0:
                     failure = "No evidence that the slowed upload completed"
+
+            if not failure:
+                # Save after the mixed activity has settled, so an earlier online
+                # callback cannot pick up this file in its own inotify capture.
+                follow_up_details: dict[str, object] = {}
+                details["follow_up"] = follow_up_details
+                start_offset = self._prepare_monitor_for_local_mutation(process, monitor_stdout, follow_up_details)
+                if not follow_up_details["monitor_ready_after_initial_sync"]:
+                    failure = "Monitor did not settle after WebSocket-triggered reconciliation"
+                else:
+                    write_text_file(monitor_root / follow_up_rel, follow_up_content)
+                    uploaded = self._wait_for_monitor_patterns(
+                        monitor_stdout,
+                        [f"Uploading new file: {follow_up_rel} ... done"],
+                        timeout_seconds=30,
+                        start_offset=start_offset,
+                        poll_interval=0.25,
+                    )
+                    output = self._read_monitor_output_from_offsets(monitor_stdout, start_offset)
+                    follow_up_details["upload_completed"] = uploaded
+                    if not uploaded:
+                        failure = "The idle local save after WebSocket activity did not upload promptly"
+                    elif "Starting a sync with Microsoft OneDrive" in output:
+                        failure = "The follow-up upload coincided with a scheduled sync"
         finally:
             self._shutdown_monitor_process(process, details)
 
@@ -252,6 +278,10 @@ class TestCase0085WebSocketWakeDuringActiveUpload(MonitorModeTestCaseBase):
                     failure = "Independent verifier did not find the completed monitor-side large upload"
                 elif (verifier_root / large_rel).stat().st_size != self.UPLOAD_SIZE:
                     failure = "Independent verifier received the wrong large-upload file size"
+                elif follow_up_rel not in verify_manifest:
+                    failure = "Independent verifier did not find the follow-up local upload"
+                elif (verifier_root / follow_up_rel).read_text(encoding="utf-8") != follow_up_content:
+                    failure = "Independent verifier downloaded unexpected follow-up local content"
 
         self._write_metadata(metadata_file, details)
         if failure:
