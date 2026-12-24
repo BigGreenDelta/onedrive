@@ -83,6 +83,12 @@ class MonitorException: ErrnoException {
 	}
 }
 
+// A bare int can be received as a ulong by std.concurrency, which would let the
+// online notification drain consume a local wake-up without acknowledging it.
+struct MonitorWorkerMessage {
+	int status;
+}
+
 class MonitorBackgroundWorker {
 	// inotify file descriptor
 	int fd;
@@ -186,7 +192,7 @@ class MonitorBackgroundWorker {
 				}
 
 				// Error occurred, tell the caller to terminate.
-				callerTid.send(-1);
+				callerTid.send(MonitorWorkerMessage(-1));
 				break;
 			}
 
@@ -209,7 +215,7 @@ class MonitorBackgroundWorker {
 			if (FD_ISSET(fd, &fds)) {
 				// Fork: publishable even while the main thread is in a long pass
 				signalLocalChange();
-				callerTid.send(1);
+				callerTid.send(MonitorWorkerMessage(1));
 
 				// Wait for the caller to acknowledge whether monitoring should continue.
 				if (isAlive) {
