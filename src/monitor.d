@@ -89,6 +89,25 @@ struct MonitorWorkerMessage {
 	int status;
 }
 
+unittest {
+	// The online notification drain must leave a worker wake-up queued for the
+	// monitor wait to receive and acknowledge.
+	auto pollTimeout = dur!"msecs"(-1);
+	thisTid.send(MonitorWorkerMessage(1));
+	bool workerMessageDrained = receiveTimeout(pollTimeout, (ulong _) {});
+	int status;
+	bool workerMessageReceived = receiveTimeout(pollTimeout, (MonitorWorkerMessage msg) {
+		status = msg.status;
+	});
+
+	thisTid.send(1);
+	bool bareIntDrained = receiveTimeout(pollTimeout, (ulong _) {});
+
+	assert(!workerMessageDrained, "Online notification drain consumed the worker wake-up");
+	assert(workerMessageReceived && status == 1);
+	assert(bareIntDrained);
+}
+
 class MonitorBackgroundWorker {
 	// inotify file descriptor
 	int fd;
