@@ -11886,6 +11886,8 @@ class SyncEngine {
 											displayFileSystemErrorMessage(exception.msg, thisFunctionName, fileToUpload);
 											recordFileUploadFailure(fileToUpload);
 										}
+										// See below: do not keep the online version as if it was the last synced one
+										itemDB.deleteById(changedItemParentDriveId, changedItemId);
 										return;
 									}
 									SysTime onlineModifiedTime = onlineFile.mtime;
@@ -11904,6 +11906,9 @@ class SyncEngine {
 										string backupPath;
 										if (!safeBackupPreserveForReplacement(fileToUpload, false, backupPath, true)) {
 											recordFileUploadFailure(fileToUpload);
+											// Without this the retry would take the online version saved above for
+											// the last synced one, and upload the older local file over it
+											itemDB.deleteById(changedItemParentDriveId, changedItemId);
 											return;
 										}
 										uploadNewFile(backupPath);
