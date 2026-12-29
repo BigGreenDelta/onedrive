@@ -166,3 +166,11 @@ Business Shared Folder end-to-end testing covers both **shared-folder shortcuts*
 Although this suite exercises a broad set of real filesystem and Microsoft Graph behaviours, it is **not exhaustive**. If you encounter a case that is not represented, or discover that a listed scenario does not actually exercise the described option or outcome, raise a discussion explaining the configuration, stimulus and expected result, or propose a test-harness pull request.
 
 Where the objective is already covered, prefer adding a named scenario with explicit positive/negative controls and independent verification; create a new test case when the behaviour is genuinely distinct. The objective is to document and continuously improve **demonstrable coverage**, not merely increase the number of green tests.
+
+## Offline monitor regression test (fork)
+
+`tests/offline_upload_retry.py` needs no account. It runs the built client in `--monitor` mode against a small in-memory stand-in for Microsoft Graph, inside `bwrap` with no network, a read-only root filesystem and a temporary `HOME`. The stand-in refuses uploads with an HTTP error and the test checks that each refused file is tried once per cycle, is counted in `monitor-status.json` until it is uploaded or gone, and is found again after a restart of the client. It takes about six minutes:
+
+```sh
+uv run --no-project python tests/offline_upload_retry.py ./onedrive
+```
