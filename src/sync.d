@@ -12589,6 +12589,16 @@ class SyncEngine {
 		return true;
 	}
 
+	// Fork: a refused session upload is tried again from the start in a new session. The refused one
+	// must not stay behind: the next start of the client resumes every session it finds before it
+	// looks at online changes, and would put these old bytes over a version that is newer by then.
+	private void discardUploadSession(string sessionFilePath) {
+		cancelUploadSessionIfPresent(sessionFilePath);
+		if (exists(sessionFilePath)) {
+			safeRemove(sessionFilePath);
+		}
+	}
+
 	// Perform the upload of file via the Upload Session that was created
 	JSONValue performSessionFileUpload(OneDriveApi activeOneDriveApiInstance, long thisFileSize, JSONValue uploadSessionData, string threadUploadSessionFilePath) {
 		// Function Start Time
@@ -12604,6 +12614,10 @@ class SyncEngine {
 
 		// Response for upload
 		JSONValue uploadResponse;
+
+		// A lost connection is retried inside the API instance and a client stop returns or ends the
+		// process, so neither of them gets here: these sessions stay resumable.
+		scope(failure) discardUploadSession(threadUploadSessionFilePath);
 
 		// https://learn.microsoft.com/en-us/graph/api/driveitem-createuploadsession?view=graph-rest-1.0#upload-bytes-to-the-upload-session
 		// You can upload the entire file, or split the file into multiple byte ranges, as long as the maximum bytes in any given request is less than 60 MiB.
@@ -12809,6 +12823,7 @@ class SyncEngine {
 						);
 					} else {
 						// newUploadSession not a JSON
+						discardUploadSession(threadUploadSessionFilePath);
 						uploadResponse = null;
 						return uploadResponse;
 					}
@@ -12829,6 +12844,7 @@ class SyncEngine {
 				// There was a file system error
 				// display the error message
 				displayFileSystemErrorMessage(e.msg, thisFunctionName, uploadSessionData["localPath"].str);
+				discardUploadSession(threadUploadSessionFilePath);
 				uploadResponse = null;
 				return uploadResponse;
 			}
