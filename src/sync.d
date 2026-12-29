@@ -205,6 +205,11 @@ class SyncEngine {
 	// updates to the shared upload-failure list so failures are not lost when
 	// multiple workers finish at the same time.
 	private Mutex fileUploadFailureMutex;
+	// Fork: every path whose upload failed and has not succeeded since, with the --monitor cycle
+	// of its last failure. 'fileUploadFailures' describes a single cycle and is emptied with it;
+	// this list is what retryFailedUploads() works through. Same mutex.
+	private ulong[string] unresolvedUploads;
+	private ulong uploadRetryCycle = 0;
 	// Fork fix: fetchRealOnlineDriveIdentifier() answers from this cache after the first
 	// lookup per drive. saveDatabaseItem() calls it for every item on a Personal account,
 	// which cost one API round trip per file and folder (hours on a first sync of a large
@@ -349,14 +354,108 @@ class SyncEngine {
 	string debugLogBreakType1 = "-----------------------------------------------------------------------------------------------------------";
 	string debugLogBreakType2 = "===========================================================================================================";
 
-	private void recordFileUploadFailure(string path) {
+	void recordFileUploadFailure(string path) {
 		fileUploadFailureMutex.lock();
 		try {
 			if (!fileUploadFailures.canFind(path)) {
 				fileUploadFailures ~= path;
 			}
+			unresolvedUploads[ensureStartsWithDotSlash(buildNormalizedPath(path))] = uploadRetryCycle;
 		} finally {
 			fileUploadFailureMutex.unlock();
+		}
+	}
+
+	// Fork: this path is online now, so an earlier failure no longer counts
+	private void clearFileUploadFailure(string path) {
+		fileUploadFailureMutex.lock();
+		try {
+			string key = ensureStartsWithDotSlash(buildNormalizedPath(path));
+			if (unresolvedUploads.remove(key)) {
+				fileUploadFailures = fileUploadFailures.filter!(failed => ensureStartsWithDotSlash(buildNormalizedPath(failed)) != key).array;
+			}
+		} finally {
+			fileUploadFailureMutex.unlock();
+		}
+	}
+
+	// Fork: a local file or folder was renamed. The failed uploads in it wait under their new path,
+	// as the old one would look like a file that was removed.
+	void renameFileUploadFailures(string oldPath, string newPath) {
+		fileUploadFailureMutex.lock();
+		scope(exit) fileUploadFailureMutex.unlock();
+		string oldKey = ensureStartsWithDotSlash(buildNormalizedPath(oldPath));
+		string newKey = ensureStartsWithDotSlash(buildNormalizedPath(newPath));
+		foreach (path; unresolvedUploads.keys) {
+			if (path == oldKey || path.startsWith(oldKey ~ "/")) {
+				unresolvedUploads[newKey ~ path[oldKey.length .. $]] = unresolvedUploads[path];
+				unresolvedUploads.remove(path);
+			}
+		}
+	}
+
+	// Fork: how many failed uploads still wait for a successful retry
+	size_t unresolvedUploadCount() {
+		fileUploadFailureMutex.lock();
+		scope(exit) fileUploadFailureMutex.unlock();
+		return unresolvedUploads.length;
+	}
+
+	// Fork: a new --monitor cycle starts. Uploads that failed before this point are due for one
+	// retry in this cycle; an upload that fails from here on waits for the next cycle.
+	void beginUploadRetryCycle() {
+		fileUploadFailureMutex.lock();
+		scope(exit) fileUploadFailureMutex.unlock();
+		uploadRetryCycle++;
+	}
+
+	// Paths that failed before this cycle and were not tried in it yet
+	private string[] uploadsDueForRetry() {
+		fileUploadFailureMutex.lock();
+		scope(exit) fileUploadFailureMutex.unlock();
+		string[] due;
+		foreach (path, failedInCycle; unresolvedUploads) {
+			if (failedInCycle < uploadRetryCycle) due ~= path;
+		}
+		return due.sort.array;
+	}
+
+	// Fork: try every upload that failed before this --monitor cycle once more. inotify reports a
+	// saved file only once and most cycles skip the full local passes (see fullLocalPassDue() in
+	// main.d), so without this a refused file stayed local until the next full scan. Called after
+	// the full passes when these do run: what they already tried is not due any more.
+	void retryFailedUploads() {
+		string[] due = uploadsDueForRetry();
+		if (due.empty) return;
+
+		string[] knownFiles;
+		pathsToCreateOnline = [];
+		newLocalFilesToUploadToOneDrive = [];
+		foreach (path; due) {
+			try {
+				if (!exists(path)) continue;
+				if (isFile(path) && pathFoundInDatabase(path)) {
+					knownFiles ~= path;
+				} else {
+					// Applies the client side filtering again: the path may be excluded by now
+					scanLocalFilesystemPathForNewDataToUpload(path);
+				}
+			} catch (FileException e) {
+				addLogEntry("Cannot retry the upload of " ~ path ~ ": " ~ e.msg);
+				recordFileUploadFailure(path);
+			}
+		}
+		// The parent folder may have been refused as well. Do not query the ones already online.
+		pathsToCreateOnline = pathsToCreateOnline.filter!(path => !pathFoundInDatabase(path)).array;
+		processNewDirectoriesToCreateOnline();
+		processNewLocalItemsToUpload();
+		// Compares the content, not only the timestamp, with the last version known to be online
+		handleLocalFileTrigger(knownFiles);
+
+		// Neither uploaded nor failed again: removed locally, excluded, or equal to the online file
+		if (exitHandlerTriggered) return;
+		foreach (path; uploadsDueForRetry()) {
+			clearFileUploadFailure(path);
 		}
 	}
 
@@ -8471,6 +8570,7 @@ class SyncEngine {
 			} else {
 				// No
 				addLogEntry("Unable to upload this modified file at this point in time: " ~ localFilePath);
+				recordFileUploadFailure(localFilePath);
 				fileDetailsFromOneDrive = null;
 				return;
 			}
@@ -8539,6 +8639,7 @@ class SyncEngine {
 					thisFunctionName,
 					localFilePath
 				);
+				recordFileUploadFailure(localFilePath);
 			}
 			return;
 		}
@@ -8653,6 +8754,7 @@ class SyncEngine {
 			}
 		} else {
 			// Upload was successful
+			clearFileUploadFailure(localFilePath);
 			addLogEntry("Uploading modified file: " ~ localFilePath ~ " ... done", fileTransferNotifications());
 
 			// As no upload failure, calculate transfer metrics in a consistent manner
@@ -10556,6 +10658,7 @@ class SyncEngine {
 				}
 			} catch(Exception e) {
 				addLogEntry("Cannot upload file changes/creation: " ~ e.msg, ["info", "notify"]);
+				recordFileUploadFailure(localFilePath);
 			}
 		}
 		processNewLocalItemsToUpload();
@@ -11731,6 +11834,7 @@ class SyncEngine {
 
 										// Save online item details to the database
 										saveItem(fileDetailsFromOneDrive);
+										clearFileUploadFailure(fileToUpload);
 									}
 								} else {
 									// The local file we are attempting to upload as a new file is different to the existing file online
@@ -11757,6 +11861,7 @@ class SyncEngine {
 											addLogEntry("File disappeared locally before new-file conflict timestamp comparison: " ~ fileToUpload);
 										} else {
 											displayFileSystemErrorMessage(exception.msg, thisFunctionName, fileToUpload);
+											recordFileUploadFailure(fileToUpload);
 										}
 										return;
 									}
@@ -11775,6 +11880,7 @@ class SyncEngine {
 										// snapshot while keeping the canonical filename present, then upload it.
 										string backupPath;
 										if (!safeBackupPreserveForReplacement(fileToUpload, false, backupPath, true)) {
+											recordFileUploadFailure(fileToUpload);
 											return;
 										}
 										uploadNewFile(backupPath);
@@ -11806,10 +11912,13 @@ class SyncEngine {
 									// The file has been checked, client side filtering checked, does not exist online - we need to upload it
 									if (debugLogging) {addLogEntry("fileDetailsFromOneDrive = checkFileOneDriveApiInstance.getPathDetailsByDriveId(parentItem.driveId, fileToUpload); generated a 404 - file does not exist online - must upload it", ["debug"]);}
 									uploadFailed = performNewFileUpload(parentItem, fileToUpload, thisFileSize, zeroDataTraversal);
+									if (!uploadFailed) clearFileUploadFailure(fileToUpload);
 								} else {
 									// some other error
 									// Default operation if not 408,429,503,504 errors
 									// - 408,429,503,504 errors are handled as a retry within oneDriveApiInstance
+									// The file was not uploaded: without this it would count as a success
+									uploadFailed = true;
 									// Display what the error is
 									displayOneDriveErrorMessage(exception.msg, thisFunctionName);
 								}

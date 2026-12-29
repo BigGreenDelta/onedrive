@@ -249,7 +249,7 @@ void writeMonitorStatusFile() {
 			"uploads_pending": JSONValue(uploadsPending),
 			"downloads_pending": JSONValue(downloadsPending),
 			"local_changes_pending": JSONValue(localChangesPendingNow()),
-			"upload_failures_unresolved": JSONValue(syncEngineInstance is null ? 0L : cast(long)syncEngineInstance.fileUploadFailures.length),
+			"upload_failures_unresolved": JSONValue(syncEngineInstance is null ? 0L : cast(long)syncEngineInstance.unresolvedUploadCount()),
 			"download_failures_unresolved": JSONValue(syncEngineInstance is null ? 0L : cast(long)syncEngineInstance.fileDownloadFailures.length)
 		]),
 		// Fork: Files On-Demand disk use and automatic free up space (see runOnDemandAutoCleanup)
@@ -1877,6 +1877,8 @@ int main(string[] cliArgs) {
 
 							// Attempt to reset syncFailures from any prior loop
 							syncEngineInstance.resetSyncFailures();
+							// Fork: uploads that failed before now are due for one retry in this cycle
+							syncEngineInstance.beginUploadRetryCycle();
 
 							// Update cached quota details from online as this may have changed online in the background outside of this application
 							syncEngineInstance.freshenCachedDriveQuotaDetails();
@@ -1902,7 +1904,8 @@ int main(string[] cliArgs) {
 
 							// Capture the failure counters before cleanupArrays() clears per-cycle state.
 							monitorCycleDownloadFailures = cast(ulong)syncEngineInstance.fileDownloadFailures.length;
-							monitorCycleUploadFailures = cast(ulong)syncEngineInstance.fileUploadFailures.length;
+							// Fork: includes uploads that failed earlier and are still waiting
+							monitorCycleUploadFailures = cast(ulong)syncEngineInstance.unresolvedUploadCount();
 							monitorCycleRecycleBinFailures = cast(ulong)syncEngineInstance.recycleBinMoveFailures.length;
 							monitorCycleSystemTimeState = appConfig.getSystemTimeStateString();
 
@@ -2377,6 +2380,7 @@ void performUploadOnlySyncProcess(string localPath, Monitor filesystemMonitor = 
 
 	// Scan the configured 'sync_dir' for new data to upload
 	syncEngineInstance.scanLocalFilesystemPathForNewData(localPath);
+	syncEngineInstance.retryFailedUploads();
 	if (appConfig.getValueBool("monitor")) {
 		// Handle any new inotify events whilst the local filesystem was being scanned
 		captureAndApplyInotifyEvents("upload_only.post_local_scan");
@@ -2428,6 +2432,7 @@ void performStandardSyncProcess(string localPath, Monitor filesystemMonitor = nu
 
 		// Scan the configured 'sync_dir' for new data to upload to OneDrive
 		syncEngineInstance.scanLocalFilesystemPathForNewData(localPath);
+		syncEngineInstance.retryFailedUploads();
 		if (appConfig.getValueBool("monitor")) {
 			// Handle any new inotify events whilst the local filesystem was being scanned
 			captureAndApplyInotifyEvents("standard_sync.local_first.post_local_scan");
@@ -2487,6 +2492,8 @@ void performStandardSyncProcess(string localPath, Monitor filesystemMonitor = nu
 				// Both passes done: later cycles may rely on inotify again
 				monitorFullLocalPassRequired = false;
 			}
+			// inotify reports a change once, so a failed upload needs its own retry
+			syncEngineInstance.retryFailedUploads();
 			if (appConfig.getValueBool("monitor")) {
 				// Handle any new inotify events whilst the local filesystem was being scanned
 				captureAndApplyInotifyEvents("standard_sync.remote_first.post_local_scan");
@@ -2604,8 +2611,10 @@ void applyPendingLocalChanges(string invocationSource) {
 						syncEngineInstance.scanLocalFilesystemPathForNewData(change.src);
 					} catch (CurlException e) {
 						if (verboseLogging) {addLogEntry("Offline, cannot create remote dir: " ~ change.src, ["verbose"]);}
+						syncEngineInstance.recordFileUploadFailure(change.src);
 					} catch (Exception e) {
 						addLogEntry("Cannot create remote directory: " ~ e.msg, ["info", "notify"]);
+						syncEngineInstance.recordFileUploadFailure(change.src);
 					}
 				} else if (debugLogging) {
 					addLogEntry("Skipping stale local directory-create observation because the path no longer exists as a directory: " ~ change.src, ["debug"]);
@@ -2642,6 +2651,7 @@ void applyPendingLocalChanges(string invocationSource) {
 					break;
 				}
 				if (verboseLogging) {addLogEntry("[M] Local item moved: " ~ change.src ~ " -> " ~ change.dst, ["verbose"]);}
+				syncEngineInstance.renameFileUploadFailures(change.src, change.dst);
 				try {
 					if ((appConfig.getValueBool("skip_dotfiles")) && (isDotFile(change.src))) {
 						syncEngineInstance.scanLocalFilesystemPathForNewData(change.dst);
