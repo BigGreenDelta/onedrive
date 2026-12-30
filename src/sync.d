@@ -6104,6 +6104,58 @@ class SyncEngine {
 		return false;
 	}
 
+	// Fork: the files in a folder that was deleted online whose content exists only here: new files
+	// that are not uploaded yet, and files changed since the last sync. Call this before the folder
+	// leaves the database, as its children leave with it.
+	private string[] localOnlyFilesInFolder(string folder) {
+		string[] localOnlyFiles;
+		// These options accept the loss of local data
+		if (bypassDataPreservation || cleanupLocalFiles) return localOnlyFiles;
+
+		foreach (DirEntry child; dirEntries(folder, SpanMode.depth, false)) {
+			try {
+				if (!child.isSymlink && child.isFile && hasLocalOnlyContent(child.name, folder)) {
+					localOnlyFiles ~= child.name;
+				}
+			} catch (FileException e) {
+				// Gone in the meantime, or not readable. Keep what cannot be checked.
+				if (exists(child.name)) localOnlyFiles ~= child.name;
+			}
+		}
+		return localOnlyFiles;
+	}
+
+	private bool hasLocalOnlyContent(string path, string folder) {
+		if (filesOnDemandActive() && isOnDemandPlaceholder(path)) return false;
+
+		foreach (driveId; onlineDriveDetails.keys) {
+			Item databaseItem;
+			if (!itemDB.selectByPath(path, driveId, databaseItem)) continue;
+
+			// Only compare the content when there is a sign of a change: the folder can be large
+			SysTime localModifiedTime = timeLastModified(path).toUTC();
+			localModifiedTime.fracSecs = Duration.zero;
+			SysTime databaseModifiedTime = databaseItem.mtime;
+			databaseModifiedTime.fracSecs = Duration.zero;
+			if ((localModifiedTime == databaseModifiedTime) && !isWaitingForUpload(path)) return false;
+			return !testFileHash(path, databaseItem) && !(filesOnDemandActive() && isUnmodifiedHydratedFile(path, databaseItem.id));
+		}
+
+		// A new file, unless it is excluded from the sync, itself or by a folder above it
+		for (; path.length > folder.length; path = dirName(path)) {
+			if (checkPathAgainstClientSideFiltering(path)) return false;
+		}
+		return true;
+	}
+
+	// Fork: this file was kept when its folder was deleted online. It is due for an upload in this
+	// --monitor cycle, which creates the folder again.
+	private void queueKeptFileForUpload(string path) {
+		fileUploadFailureMutex.lock();
+		scope(exit) fileUploadFailureMutex.unlock();
+		unresolvedUploads.require(ensureStartsWithDotSlash(buildNormalizedPath(path)), 0);
+	}
+
 	// Process items that need to be removed from the local filesystem as they were removed online
 	void processDeleteItems() {
 		// Function Start Time
@@ -6135,6 +6187,18 @@ class SyncEngine {
 						addLogEntry("Trying to delete local file: " ~ path);
 					} else {
 						addLogEntry("Trying to delete local directory: " ~ path);
+					}
+				}
+
+				string[] keptFiles;
+				bool folderNotReadable = false;
+				if (!dryRun && exists(path) && isDir(path)) {
+					try {
+						keptFiles = localOnlyFilesInFolder(path);
+					} catch (FileException e) {
+						// It is not known what is only local, so nothing in the folder is removed
+						displayFileSystemErrorMessage(e.msg, thisFunctionName, path);
+						folderNotReadable = true;
 					}
 				}
 
@@ -6170,7 +6234,7 @@ class SyncEngine {
 					}
 				}
 
-				if (needsRemoval) {
+				if (needsRemoval && !folderNotReadable) {
 					// Log the action
 					if (item.type == ItemType.file) {
 						addLogEntry("Deleting local file: " ~ path, fileTransferNotifications());
@@ -6187,10 +6251,18 @@ class SyncEngine {
 								// Remove any children of this path if they still exist
 								// Resolve 'Directory not empty' error when deleting local files
 								foreach (DirEntry child; dirEntries(path, SpanMode.depth, false)) {
+									if (keptFiles.canFind!(kept => (kept == child.name) || kept.startsWith(child.name ~ "/"))) continue;
 									attrIsDir(child.linkAttributes) ? rmdir(child.name) : safeRemove(child.name);
+									if (!keptFiles.empty) notifyExpectedLocalRemoval(child.name);
 								}
-								// Remove the path now that it is empty of children
-								rmdirRecurse(path);
+								if (keptFiles.empty) {
+									// Remove the path now that it is empty of children
+									rmdirRecurse(path);
+								}
+								foreach (kept; keptFiles) {
+									if (verboseLogging) {addLogEntry("The folder was deleted online but contains local data that is not online; keeping the local file: " ~ kept, ["verbose"]);}
+									queueKeptFileForUpload(kept);
+								}
 							} catch (FileException e) {
 								// display the error message
 								displayFileSystemErrorMessage(e.msg, thisFunctionName, path);
