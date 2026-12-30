@@ -454,7 +454,7 @@ class SyncEngine {
 					// Applies the client side filtering again: the path may be excluded by now
 					scanLocalFilesystemPathForNewDataToUpload(path);
 				}
-			} catch (FileException e) {
+			} catch (Exception e) {
 				addLogEntry("Cannot retry the upload of " ~ path ~ ": " ~ e.msg);
 				recordFileUploadFailure(path);
 			}
@@ -6117,8 +6117,9 @@ class SyncEngine {
 				if (!child.isSymlink && child.isFile && hasLocalOnlyContent(child.name, folder)) {
 					localOnlyFiles ~= child.name;
 				}
-			} catch (FileException e) {
-				// Gone in the meantime, or not readable. Keep what cannot be checked.
+			} catch (Exception e) {
+				// Gone in the meantime, not readable, or a name that is not valid UTF-8, which the
+				// regular expression of the 'skip_file' check refuses. Keep what cannot be checked.
 				if (exists(child.name)) localOnlyFiles ~= child.name;
 			}
 		}
@@ -6247,6 +6248,11 @@ class SyncEngine {
 						if (isFile(path)) {
 							safeRemove(path);
 						} else {
+							// Before the removal, as an error there must not leave a kept file uncounted
+							foreach (kept; keptFiles) {
+								if (verboseLogging) {addLogEntry("The folder was deleted online but contains local data that is not online; keeping the local file: " ~ kept, ["verbose"]);}
+								queueKeptFileForUpload(kept);
+							}
 							try {
 								// Remove any children of this path if they still exist
 								// Resolve 'Directory not empty' error when deleting local files
@@ -6258,10 +6264,6 @@ class SyncEngine {
 								if (keptFiles.empty) {
 									// Remove the path now that it is empty of children
 									rmdirRecurse(path);
-								}
-								foreach (kept; keptFiles) {
-									if (verboseLogging) {addLogEntry("The folder was deleted online but contains local data that is not online; keeping the local file: " ~ kept, ["verbose"]);}
-									queueKeptFileForUpload(kept);
 								}
 							} catch (FileException e) {
 								// display the error message

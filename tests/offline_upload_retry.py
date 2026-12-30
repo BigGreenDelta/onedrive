@@ -269,6 +269,8 @@ class Client:
         self.process: subprocess.Popen | None = None
 
     def start(self) -> None:
+        # Otherwise the status of the previous process could be taken for the new one
+        (self.confdir / "monitor-status.json").unlink(missing_ok=True)
         with self.log.open("ab") as log:
             self.process = subprocess.Popen([self.binary, "--monitor", "--confdir", str(self.confdir)],
                                             stdout=log, stderr=subprocess.STDOUT)
@@ -557,6 +559,8 @@ def case_folder_deleted(client: Client, graph: Graph) -> None:
     """Files that exist only locally survive the online deletion of their folder."""
     folders = {name: graph.put(ROOT, name, None)["id"] for name in ("first", "second")}
     changed = []
+    third = graph.put(ROOT, "third", None)["id"]
+    graph.put(third, "online.txt", b"online version")
     for folder in folders.values():
         graph.put(folder, "online.txt", b"online version")
         changed.append(graph.put(folder, "changed.txt", b"online version")["id"])
@@ -599,6 +603,23 @@ def case_folder_deleted(client: Client, graph: Graph) -> None:
             check(graph.data(f"{name}/{path}") == data, f"{name}/{path} was uploaded")
         check(graph.data(f"{name}/online.txt") is None, f"the deleted file in '{name}' stays deleted")
     check(client.unresolved() == 0, "no failed uploads left")
+
+    print("-- a folder with a file name that is not valid UTF-8 is deleted online while the client is stopped")
+    client.stop()
+    badly_named = os.fsencode(client.sync / "third") + b"/\xee\xf2\xf7\xe5\xf2.txt"
+    Path(os.fsdecode(badly_named)).write_bytes(b"local data")
+    first_cycle(client)
+    client.stop()
+    graph.delete(third)
+    for start in (1, 2):
+        (client.sync / f"start-{start}.txt").write_bytes(b"new file")
+        first_cycle(client)
+        check(client.process.poll() is None, f"the client still runs after start {start}")
+        check(graph.data(f"start-{start}.txt") == b"new file", f"start {start} uploaded a new file")
+        check(client.unresolved() == 0, "no failed uploads left")
+        client.stop()
+    check(os.path.exists(badly_named), "the badly named file was kept")
+    check(not (client.sync / "third/online.txt").exists(), "the other file in its folder was removed")
 
 
 CASES = {
