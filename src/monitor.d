@@ -1126,7 +1126,23 @@ final class Monitor {
 			inotifyMutex.unlock();
 		}
 
-		if (event.len > 0) path ~= fromStringz(event.name.ptr);
+		if (event.len > 0) {
+			import std.utf : validate, UTFException;
+
+			// Linux supplies raw filename bytes. Reject invalid names before
+			// move matching or the UTF-8 regular expressions in selective sync.
+			auto name = fromStringz(event.name.ptr);
+			try {
+				validate(name);
+			} catch (UTFException) {
+				import std.digest : toHexString;
+
+				string directory = path.empty ? "." : path;
+				addLogEntry("Skipping item with invalid UTF-8 name in " ~ directory ~ " (filename bytes in hex: " ~ toHexString(cast(const(ubyte)[]) name) ~ ")");
+				return false;
+			}
+			path ~= name;
+		}
 		if (debugLogging) {addLogEntry("inotify path event for: " ~ path, ["debug"]);}
 		return true;
 	}

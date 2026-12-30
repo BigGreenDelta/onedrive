@@ -89,6 +89,7 @@ class TestCase0020MonitorModeValidation(MonitorModeTestCaseBase):
         ]
         context.log(f"Executing Test Case {self.case_id}: {command_to_string(command)}")
 
+        invalid_path = sync_root / root_name / os.fsdecode(b"\xee\xf2.txt")
         process, initial_sync_complete = self._launch_monitor_process(context, command, stdout_file, stderr_file)
         try:
             details["initial_sync_complete"] = initial_sync_complete
@@ -103,9 +104,12 @@ class TestCase0020MonitorModeValidation(MonitorModeTestCaseBase):
                 )
 
             mutation_log_start_offset = self._prepare_monitor_for_local_mutation(process, stdout_file, details)
+            # Linux permits arbitrary filename bytes. Filtering an invalid name
+            # must leave the monitor able to process the next write.
+            invalid_path.write_bytes(b"local only")
             monitor_added_relative = f"{root_name}/monitor-added.txt"
             write_text_file(sync_root / monitor_added_relative, "added while monitor mode was running\n")
-            required_patterns = [f"Uploading new file: {monitor_added_relative} ... done"]
+            required_patterns = ["invalid UTF-8", f"Uploading new file: {monitor_added_relative} ... done"]
             mutation_processed, post_mutation_log_segment = self._wait_for_stdout_growth_patterns(
                 stdout_file,
                 start_offset=mutation_log_start_offset,
@@ -113,11 +117,17 @@ class TestCase0020MonitorModeValidation(MonitorModeTestCaseBase):
                 timeout_seconds=180,
             )
             details["post_mutation_sync_complete"] = self.SYNC_COMPLETE_PATTERN in post_mutation_log_segment
-            details["mutation_processed"] = mutation_processed
+            details["mutation_processed"] = mutation_processed and process.poll() is None
+            details["invalid_name_preserved"] = invalid_path.is_file() and invalid_path.read_bytes() == b"local only"
             details["post_mutation_log_segment_length"] = len(post_mutation_log_segment)
             details["mutation_required_patterns"] = required_patterns
         finally:
             self._shutdown_monitor_process(process, details)
+            # Keep non-UTF-8 paths out of test artefact collection.
+            invalid_path.unlink(missing_ok=True)
+
+        if not details.get("invalid_name_preserved"):
+            return self.fail_result(self.case_id, self.name, "Invalid local filename was not preserved", artifacts, details)
 
         # A remote file found by the verifier does not alone establish that the
         # running monitor observed and processed the inotify create event.
@@ -164,6 +174,8 @@ class TestCase0020MonitorModeValidation(MonitorModeTestCaseBase):
             f"{root_name}/baseline.txt": b"baseline\n",
             f"{root_name}/monitor-added.txt": b"added while monitor mode was running\n",
         }
+        if set(remote_manifest) != {root_name, *expected_files}:
+            return self.fail_result(self.case_id, self.name, "Unexpected remote files after invalid name", artifacts, details)
         for relative, expected in expected_files.items():
             path = verify_root / relative
             if not path.is_file() or path.read_bytes() != expected:

@@ -615,6 +615,23 @@ def interrupt_upload(client: Client, graph: Graph, path: Path, local: bytes, rep
     return key
 
 
+def case_invalid_name(client: Client, graph: Graph) -> None:
+    docs = graph.put(ROOT, "docs", None)["id"]
+    first_cycle(client)
+    bad = client.sync / "docs" / os.fsdecode(b"\xee\xf2.txt")
+    bad.write_bytes(b"local only")
+    wait_for(lambda: client.process.poll() is not None or b"invalid UTF-8" in client.log.read_bytes(),
+             "monitor handled a non-UTF-8 name", 30)
+    check(client.process.poll() is None, "monitor survived the invalid name")
+    check(b"EEF22E747874" in client.log.read_bytes(), "log identifies the skipped name by its bytes")
+    good = client.sync / "docs/caf\u00e9.txt"
+    good.write_bytes(b"valid name")
+    wait_for(lambda: graph.data(f"docs/{good.name}") == b"valid name", "later UTF-8 file uploaded", 45)
+    check(bad.read_bytes() == b"local only", "invalid name left untouched")
+    check([v["name"] for v in graph.items.values() if v["parentReference"]["id"] == docs] == [good.name],
+          "only the valid file reached the drive")
+
+
 def case_damaged(client: Client, graph: Graph, damage: str) -> None:
     docs = graph.put(ROOT, "docs", None)["id"]
     graph.put(docs, "large.bin", b"baseline", "2020-01-01T00:00:00Z")
@@ -871,6 +888,7 @@ def case_folder_deleted(client: Client, graph: Graph) -> None:
 
 CASES = {
     "retry": case_retry,
+    "invalid-name": case_invalid_name,
     "online-rename": case_online_rename,
     "backup": case_backup,
     "session": case_session,
