@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from framework.base import E2ETestCase
+from testcases.remote_move_identity import MonitoredRemoteMoveCase, snapshot_remote_identities
 from framework.context import E2EContext
 from framework.manifest import build_manifest, write_manifest
 from framework.result import TestResult
@@ -37,7 +37,7 @@ class ScenarioResult:
     details: dict | None = None
 
 
-class TestCase0021ResumableTransfersValidation(E2ETestCase):
+class TestCase0021ResumableTransfersValidation(MonitoredRemoteMoveCase):
     case_id = "0021"
     name = "resumable transfers validation"
     description = "Validate resumable transfers, source identity, and modified multi-fragment XLSX/PDF/PNG upload-session replacement"
@@ -1161,10 +1161,11 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
         return self._scenario_pass(scenario_id, description, artifacts, details)
 
     def _run_upload_target_change_scenario(
-        self, context: E2EContext, root_name: str, work: Path, logs: Path
+        self, context: E2EContext, root_name: str, work: Path, logs: Path, *, rename: bool = False
     ) -> ScenarioResult:
-        scenario_id = "RT-0006"
-        description = "online edit during an interrupted modified upload"
+        scenario_id = "RT-0007" if rename else "RT-0006"
+        action = "rename" if rename else "edit"
+        description = f"online {action} during an interrupted modified upload"
         relative = f"{root_name}/{scenario_id}"
         filename = "session-target-change.bin"
         artifacts = []
@@ -1232,14 +1233,35 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
             return fail("The session had no partial transfer to resume")
 
         online = b"edit from the other client\n"
-        peer.write_bytes(online)
-        if sync("peer", "edit").returncode:
-            return fail("The second client could not upload its edit")
+        if rename:
+            old, new = f"{relative}/{filename}", f"{relative}/renamed.bin"
+            baseline = snapshot_remote_identities(conf / "items.sqlite3", root_name)
+            stdout_file, stderr_file = outputs("rename")
+            error = self._move_existing_items_online(
+                context, config_dir=work / "peer" / "conf", sync_root=work / "peer" / "sync",
+                root_name=relative, moves=[(old, new)], stdout_file=stdout_file, stderr_file=stderr_file,
+                details=details,
+            )
+            if error:
+                return fail(error)
+        else:
+            peer.write_bytes(online)
+            if sync("peer", "edit").returncode:
+                return fail("The second client could not upload its edit")
         result = sync("original", "restart")
         if result.returncode or self._find_resumable_state_files(conf, ["session_upload.*"]):
             return fail("Restart failed or left stale upload state")
         if sync("verify", "verify", "--download-only", "--resync", "--resync-auth").returncode:
             return fail("Independent download failed")
+        if rename:
+            remote = snapshot_remote_identities(work / "verify" / "conf" / "items.sqlite3", root_name)
+            if old not in baseline or old in remote or remote.get(new) != baseline[old]:
+                return fail("The rename did not preserve the original online identity")
+            for path in (local, verified):
+                renamed = path.with_name("renamed.bin")
+                if path.exists() or not renamed.is_file() or self._sha256_file(renamed) != local_hash:
+                    return fail(f"Interrupted edit missing under the new name at {renamed}")
+            return self._scenario_pass(scenario_id, description, artifacts, details)
         for path in (local, verified):
             backups = list(path.parent.glob("session-target-change-*-safeBackup-*.bin"))
             if not path.is_file() or path.read_bytes() != online:
@@ -3706,6 +3728,11 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
         if context.should_run_scenario(self.case_id, "RT-0006"):
             results.append(self._run_upload_target_change_scenario(
                 context, root_name, case_work_dir / "rt0006-upload-target", case_log_dir / "rt0006-upload-target"
+            ))
+
+        if context.should_run_scenario(self.case_id, "RT-0007"):
+            results.append(self._run_upload_target_change_scenario(
+                context, root_name, case_work_dir / "rt0007-upload-rename", case_log_dir / "rt0007-upload-rename", rename=True
             ))
 
         failed = [result for result in results if not result.passed]

@@ -4668,14 +4668,15 @@ class SyncEngine {
 							// Flag that the item was moved | renamed
 							itemWasMoved = true;
 
-							// A pure online move keeps the same content, so align the local
-							// timestamp with the remote metadata. When content changed as well,
-							// retain the timestamp of the bytes that are still present locally;
-							// downloadFileItem() will set the new timestamp after replacement.
-							// An edit that still waits for its upload also keeps its own timestamp: the
-							// first full pass after a restart finds a changed file only by its timestamp.
+							// A rename applies the path, not the bytes. An offline edit or a
+							// discarded session has no retry entry after restart. Preserve its
+							// timestamp so the first scan can distinguish it from the baseline.
 							if ((changedOneDriveItem.type == ItemType.file) && !fileContentChanged && !isWaitingForUpload(changedItemPath)) {
-								setLocalPathTimestamp(dryRun, changedItemPath, changedOneDriveItem.mtime);
+								SysTime localModifiedTime = timeLastModified(changedItemPath).toUTC();
+								localModifiedTime.fracSecs = Duration.zero;
+								if (localModifiedTime == existingItemModifiedTime) {
+									setLocalPathTimestamp(dryRun, changedItemPath, changedOneDriveItem.mtime);
+								}
 							}
 						} else {
 							// Rename failed - do NOT track as moved, do NOT touch timestamps on the target path

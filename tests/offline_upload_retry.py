@@ -571,19 +571,10 @@ def case_session(client: Client, graph: Graph) -> None:
     check(not graph.attempts("POST", "createUploadSession", restarted), "in the session that was interrupted")
 
 
-def case_resume(client: Client, graph: Graph, change: str) -> None:
-    """Crash after one accepted fragment, then change the destination while Linux is off."""
-    docs = graph.put(ROOT, "docs", None)["id"]
-    path = client.sync / "docs/large.bin"
-    local = os.urandom(11_000_000)
-    online = b"newer online version"
-    if change not in ("created", "new", "bad-404"):
-        graph.put(docs, path.name, b"baseline", "2020-01-01T00:00:00Z")
-    first_cycle(client)
+def interrupt_upload(client: Client, graph: Graph, path: Path, local: bytes, replacement: int = 0) -> str:
     graph.refused = [("PUT", " bytes 10485760-", 0)]
-    replacement = change in ("replace-403", "replace-404")
     if replacement:
-        graph.expire_once = int(change[-3:])
+        graph.expire_once = replacement
     path.write_bytes(local)
     wait_for(lambda: len(graph.attempts("PUT", "/upload/")) >= (3 if replacement else 2), "second fragment interrupted", 60)
     client.kill()
@@ -594,6 +585,55 @@ def case_resume(client: Client, graph: Graph, change: str) -> None:
     check(graph.sessions[key]["data"] == local[:10485760] and client.session_files() == 1,
           "one fragment and one saved session")
     graph.refused = []
+    return key
+
+
+def case_relocation(client: Client, graph: Graph, interrupted: bool, move: bool) -> None:
+    docs = graph.put(ROOT, "docs", None)["id"]
+    other = graph.put(ROOT, "other", None)["id"]
+    item = graph.put(docs, "large.bin", b"baseline", "2020-01-01T00:00:00Z")
+    first_cycle(client)
+    path = client.sync / "docs/large.bin"
+    if interrupted:
+        local = os.urandom(11_000_000)
+        key = interrupt_upload(client, graph, path, local)
+    else:
+        client.stop()
+        local = b"offline edit"
+        path.write_bytes(local)
+
+    if move:
+        item["parentReference"]["id"] = other
+    graph.rename(item["id"], "large.bin" if move else "renamed.bin")
+    target = "other/large.bin" if move else "docs/renamed.bin"
+    restart = time.time()
+    first_cycle(client)
+    client.stop()
+    if interrupted:
+        check(not graph.attempts("PUT", f"/upload/{key}", restart) and not graph.sessions and not client.session_files(),
+              "interrupted upload retired without writing to the old path")
+    check(not path.exists() and graph.data("docs/large.bin") is None, "old path remains absent")
+    check(graph.by_path(target)["id"] == item["id"] and (client.sync / target).read_bytes() == local,
+          "same online item and local edit at the new path")
+    uploaded = graph.data(target) == local
+    graph.delete(item["id"])
+    first_cycle(client)
+    check(uploaded, "edit reached the new path online before the later deletion")
+    check(not (client.sync / target).exists() and graph.data(target) is None, "later online deletion applied")
+    check(not any(p.is_file() for p in client.sync.rglob("*")), "no spurious local backup or resurrected file")
+
+
+def case_resume(client: Client, graph: Graph, change: str) -> None:
+    """Crash after one accepted fragment, then change the destination while Linux is off."""
+    docs = graph.put(ROOT, "docs", None)["id"]
+    path = client.sync / "docs/large.bin"
+    local = os.urandom(11_000_000)
+    online = b"newer online version"
+    if change not in ("created", "new", "bad-404"):
+        graph.put(docs, path.name, b"baseline", "2020-01-01T00:00:00Z")
+    first_cycle(client)
+    replacement = int(change[-3:]) if change in ("replace-403", "replace-404") else 0
+    key = interrupt_upload(client, graph, path, local, replacement)
     if change == "legacy":
         state, = client.confdir.glob("session_upload.*")
         saved = json.loads(state.read_text())
@@ -761,6 +801,9 @@ CASES = {
     **{f"resume-{change}": lambda client, graph, change=change: case_resume(client, graph, change)
        for change in ("changed", "created", "deleted", "unchanged", "new", "error", "bad-404", "legacy",
                       "replace-403", "replace-404")},
+    **{f"{mode}-{action}": lambda client, graph, mode=mode, action=action:
+       case_relocation(client, graph, mode == "resume", action == "move")
+       for mode in ("resume", "offline") for action in ("rename", "move")},
     "denied": case_denied,
     "fresh-backup": case_fresh_backup,
     "folder-deleted": case_folder_deleted,
