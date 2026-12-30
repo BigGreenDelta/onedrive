@@ -879,6 +879,10 @@ final class Monitor {
 				}
 				
 				if (entryIsDirectory) {
+					// An invalid name must not abort watch setup for the remaining siblings.
+					if (!validMonitorName(dirname, baseName(currentPath))) {
+						continue;
+					}
 					if (debugLogging) {addLogEntry("Calling addRecursive() for this directory: " ~ entry.name, ["debug"]);}
 					addRecursive(entry.name);
 				}
@@ -1105,6 +1109,23 @@ final class Monitor {
 		}
 	}
 
+	// Linux supplies raw filename bytes. Reject invalid names before move
+	// matching or the UTF-8 regular expressions in selective sync.
+	private bool validMonitorName(string path, const(char)[] name) {
+		import std.utf : validate, UTFException;
+
+		try {
+			validate(name);
+		} catch (UTFException) {
+			import std.digest : toHexString;
+
+			string directory = path.empty ? "." : path;
+			addLogEntry("Skipping item with invalid UTF-8 name in " ~ directory ~ " (filename bytes in hex: " ~ toHexString(cast(const(ubyte)[]) name) ~ ")");
+			return false;
+		}
+		return true;
+	}
+
 	// Return the file path from an inotify event
 	private bool getPath(const(inotify_event)* event, out string path) {
 		path = null;
@@ -1127,18 +1148,8 @@ final class Monitor {
 		}
 
 		if (event.len > 0) {
-			import std.utf : validate, UTFException;
-
-			// Linux supplies raw filename bytes. Reject invalid names before
-			// move matching or the UTF-8 regular expressions in selective sync.
 			auto name = fromStringz(event.name.ptr);
-			try {
-				validate(name);
-			} catch (UTFException) {
-				import std.digest : toHexString;
-
-				string directory = path.empty ? "." : path;
-				addLogEntry("Skipping item with invalid UTF-8 name in " ~ directory ~ " (filename bytes in hex: " ~ toHexString(cast(const(ubyte)[]) name) ~ ")");
+			if (!validMonitorName(path, name)) {
 				return false;
 			}
 			path ~= name;

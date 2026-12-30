@@ -201,7 +201,7 @@ def handler(graph: Graph) -> type[BaseHTTPRequestHandler]:
             base = f"/drives/{DRIVE}"
             if path == base:
                 return self.reply(200, drive)
-            if path == f"{base}/root":
+            if path == f"{base}/root" or (graph.short_drive_id and path == f"/drives/{DRIVE[1:]}/root"):
                 return self.reply(200, graph.items[ROOT])
             if match := re.fullmatch(rf"{base}/root:/(.*?):?", path):
                 item = graph.by_path(match[1])
@@ -619,6 +619,24 @@ def interrupt_upload(client: Client, graph: Graph, path: Path, local: bytes, rep
     return key
 
 
+def case_invalid_directory(client: Client, graph: Graph) -> None:
+    siblings = [f"dir{n}" for n in range(8)]
+    for name in siblings:
+        graph.put(ROOT, name, None)
+    first_cycle(client)
+    client.stop()
+    bad = client.sync / os.fsdecode(b"\xee\xf2\xf7")
+    bad.mkdir()
+    first_cycle(client)
+    for name in siblings:
+        (client.sync / name / "file.txt").write_bytes(name.encode())
+    wait_for(lambda: all(graph.data(f"{name}/file.txt") == name.encode() for name in siblings),
+             "all eight sibling folders uploaded without another restart", 45)
+    check(bad.is_dir(), "invalid directory preserved")
+    check(client.log.read_bytes().count(b"filename bytes in hex: EEF2F7)") == 1,
+          "invalid directory logged once during watch setup")
+
+
 def case_invalid_name(client: Client, graph: Graph) -> None:
     docs = graph.put(ROOT, "docs", None)["id"]
     first_cycle(client)
@@ -913,6 +931,7 @@ CASES = {
        for kind in ("existing", "new", "placeholder")},
     "resume-drive15": lambda client, graph: case_resume(client, graph, "drive15"),
     "retry": case_retry,
+    "invalid-directory": case_invalid_directory,
     "invalid-name": case_invalid_name,
     "online-rename": case_online_rename,
     "backup": case_backup,
