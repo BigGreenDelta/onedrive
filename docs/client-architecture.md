@@ -477,10 +477,11 @@ The client can use:
 
 Startup processes interrupted uploads before online reconciliation. A saved upload URL and byte range establish where the transfer stopped. The worker also checks that both ends still match the original session.
 
-* The destination is looked up by drive, parent and filename. An existing file must retain its item ID and eTag. For a new file, Graph must still report the child missing under a valid parent.
+* The destination is looked up by drive, parent and filename. An existing file must retain its item ID and either its eTag or both its size and a matching non-empty hash of the same kind (SHA-256 or QuickXorHash). The client saves these values before opening the session because session creation can change the eTag.
+* A new upload requests conflict failure if the name is already occupied. The client checks the destination immediately after session creation. A new file can resume if Graph reports a missing child under a valid parent or the same zero-byte placeholder observed at creation.
 * The local source must retain its size and full-precision modification time.
 
-If either check fails, the client attempts to cancel the session and removes its saved state. Normal reconciliation then evaluates the local edit against the existing database baseline and online state. A replacement URL after a fragment refusal retains the original destination information. The client allows one immediate replacement per attempt for an expired or missing session (HTTP 403 or 404). Further refusals go through normal upload failure handling.
+If either check fails, the client attempts to cancel the session and removes its saved state. Normal reconciliation then evaluates the local edit against the existing database baseline and online state. Before requesting a replacement URL, the client repeats both checks and sends the current eTag in `If-Match` if the target exists. It saves the replacement URL together with the new observation. The client allows one immediate replacement per attempt for an expired or missing session (HTTP 403 or 404). Further refusals go through normal upload failure handling.
 
 ### Post-upload metadata and SharePoint enrichment
 

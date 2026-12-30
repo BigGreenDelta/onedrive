@@ -1210,7 +1210,7 @@ class OneDriveApi {
 	// where the local path need not be relative to the root of the target drive.
 	JSONValue getUploadTarget(string driveId, string parentId, string filename) {
 		string url = driveByIdUrl ~ driveId ~ "/items/" ~ parentId ~ ":/" ~ encodeComponent(filename);
-		return get(url ~ "?select=id,name,eTag,parentReference,file,deleted");
+		return get(url ~ "?select=id,name,eTag,parentReference,file,deleted,size");
 	}
 
 	// Return the details of the specified item based on its driveID and itemID

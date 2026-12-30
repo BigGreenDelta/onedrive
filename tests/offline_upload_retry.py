@@ -57,7 +57,12 @@ class Graph:
         self.deleted: dict[str, dict] = {}
         self.sessions: dict[str, dict] = {}
         self.expire_once = 0
+        self.change_etag = False
+        self.placeholder = False
+        self.keep_placeholder = False
+        self.preconditions: list[tuple[str | None, str | None]] = []
         self.on_delta = None
+        self.on_expiry = None
         self.unhandled: list[str] = []
         self.counter = 100
         self.items[ROOT] = {
@@ -228,10 +233,24 @@ def handler(graph: Graph) -> type[BaseHTTPRequestHandler]:
                     child = graph.child(item["id"], match[1])
                     return self.reply(200, child) if child else self.error(404, "itemNotFound", "Item not found")
                 if (match := re.fullmatch(r":/(.+):/createUploadSession", rest)) and self.command == "POST":
+                    child = graph.child(item["id"], match[1])
+                    supplied = self.headers.get("If-Match")
+                    expected = child["eTag"] if child else None
+                    graph.preconditions.append((supplied, expected))
+                    if supplied is not None and supplied != expected:
+                        return self.error(412, "preconditionFailed", "ETag does not match current item's value")
+                    if child and json.loads(data)["item"]["@microsoft.graph.conflictBehavior"] == "fail":
+                        return self.error(409, "nameAlreadyExists", "Name already exists")
+                    if child and graph.change_etag:
+                        graph.rename(child["id"], child["name"])
+                    if not child and graph.placeholder:
+                        child = graph.put(item["id"], match[1], b"")
                     graph.counter += 1
                     key = f"s{graph.counter}"
                     graph.sessions[key] = {"parent": item["id"], "name": match[1], "data": b"",
                                            "modified": json.loads(data)["item"]["fileSystemInfo"]["lastModifiedDateTime"]}
+                    if graph.placeholder and child and child["size"] == 0:
+                        graph.sessions[key]["placeholder"] = child["id"]
                     return self.reply(200, {"uploadUrl": f"https://graph.microsoft.com/upload/{key}", **self.progress(key)})
                 if (match := re.fullmatch(r":/(.+):/content", rest)) and self.command == "PUT":
                     return self.reply(201, graph.put(item["id"], match[1], data))
@@ -249,10 +268,15 @@ def handler(graph: Graph) -> type[BaseHTTPRequestHandler]:
             if self.command == "GET":
                 return self.reply(200, self.progress(key))
             if self.command == "DELETE":
+                placeholder = graph.items.get(session.get("placeholder"))
+                if placeholder and not graph.keep_placeholder and placeholder["size"] == 0:
+                    graph.delete(placeholder["id"])
                 del graph.sessions[key]
                 return self.reply(204)
             if graph.expire_once:
                 status, graph.expire_once = graph.expire_once, 0
+                if graph.on_expiry:
+                    graph.on_expiry()
                 if status == 403:
                     return self.error(403, "accessDenied", "Access denied")
                 del graph.sessions[key]
@@ -576,9 +600,12 @@ def interrupt_upload(client: Client, graph: Graph, path: Path, local: bytes, rep
     if replacement:
         graph.expire_once = replacement
     path.write_bytes(local)
-    wait_for(lambda: len(graph.attempts("PUT", "/upload/")) >= (3 if replacement else 2), "second fragment interrupted", 60)
+    wait_for(lambda: len(graph.attempts("PUT", "/upload/")) >= (3 if replacement else 2) or
+             any(sent != expected for sent, expected in graph.preconditions), "fragment or precondition response", 60)
     client.kill()
     if replacement:
+        check(all(sent == expected for sent, expected in graph.preconditions),
+              f"replacement uses the current eTag {graph.preconditions}")
         check(len(graph.attempts("POST", "createUploadSession")) == 2 and len(graph.sessions) == 1,
               "one replacement session superseded the expired URL")
     key, = graph.sessions
@@ -586,6 +613,25 @@ def interrupt_upload(client: Client, graph: Graph, path: Path, local: bytes, rep
           "one fragment and one saved session")
     graph.refused = []
     return key
+
+
+def case_expiry_edit(client: Client, graph: Graph, placeholder: bool) -> None:
+    """A replacement cannot adopt an edit made while the old URL was in use."""
+    docs = graph.put(ROOT, "docs", None)["id"]
+    graph.placeholder = placeholder
+    if not placeholder:
+        graph.put(docs, "large.bin", b"baseline", "2020-01-01T00:00:00Z")
+    first_cycle(client)
+    # Same size as the baseline. A size-only fallback would overwrite it.
+    graph.on_expiry = lambda: graph.put(docs, "large.bin", b"new data", "2099-01-01T00:00:00Z")
+    graph.expire_once = 403
+    path = client.sync / "docs/large.bin"
+    local = os.urandom(11_000_000)
+    path.write_bytes(local)
+    wait_for(lambda: client.unresolved() == 1 or len(graph.preconditions) > 1, "expiry handled", 45)
+    check(len(graph.preconditions) == 1, "no replacement requested over a concurrent edit")
+    check(not graph.sessions and not client.session_files(), "expired URL retired")
+    check(graph.data("docs/large.bin") == b"new data" and path.read_bytes() == local, "both edits retained")
 
 
 def case_relocation(client: Client, graph: Graph, interrupted: bool, move: bool) -> None:
@@ -629,10 +675,14 @@ def case_resume(client: Client, graph: Graph, change: str) -> None:
     path = client.sync / "docs/large.bin"
     local = os.urandom(11_000_000)
     online = b"newer online version"
-    if change not in ("created", "new", "bad-404"):
+    graph.placeholder = change.startswith("placeholder")
+    graph.keep_placeholder = change.startswith("placeholder-stays")
+    graph.change_etag = change.startswith("etag")
+    if not graph.placeholder and change not in ("created", "new", "bad-404"):
         graph.put(docs, path.name, b"baseline", "2020-01-01T00:00:00Z")
     first_cycle(client)
-    replacement = int(change[-3:]) if change in ("replace-403", "replace-404") else 0
+    replacement = int(change[-3:]) if change.endswith(("-403", "-404")) and change != "bad-404" else 0
+    should_resume = replacement or change in ("unchanged", "new") or graph.change_etag or graph.placeholder
     key = interrupt_upload(client, graph, path, local, replacement)
     if change == "legacy":
         state, = client.confdir.glob("session_upload.*")
@@ -645,7 +695,7 @@ def case_resume(client: Client, graph: Graph, change: str) -> None:
         graph.put(docs, path.name, online, "2099-01-01T00:00:00Z")
     elif change == "deleted":
         graph.delete(graph.child(docs, path.name)["id"])
-    elif not replacement and change not in ("unchanged", "new"):
+    elif not should_resume:
         graph.put(docs, path.name, online, "2099-01-01T00:00:00Z")
     expected = graph.child(docs, path.name)
     identity = (expected["id"], expected["eTag"]) if expected else None
@@ -663,7 +713,7 @@ def case_resume(client: Client, graph: Graph, change: str) -> None:
         check(len(backups) == 1 and backups[0].read_bytes() == local, "local edit preserved separately")
     else:
         check(graph.data("docs/large.bin") == local, "local edit uploaded")
-    if replacement or change in ("unchanged", "new"):
+    if should_resume:
         check(len(resumed) == 1 and not graph.attempts("POST", "createUploadSession", restart),
               "same session finished with one remaining fragment")
     else:
@@ -800,10 +850,13 @@ CASES = {
     "session": case_session,
     **{f"resume-{change}": lambda client, graph, change=change: case_resume(client, graph, change)
        for change in ("changed", "created", "deleted", "unchanged", "new", "error", "bad-404", "legacy",
-                      "replace-403", "replace-404")},
+                      "replace-403", "replace-404", "etag", "etag-403", "etag-404", "placeholder",
+                      "placeholder-stays", "placeholder-403", "placeholder-stays-403")},
     **{f"{mode}-{action}": lambda client, graph, mode=mode, action=action:
        case_relocation(client, graph, mode == "resume", action == "move")
        for mode in ("resume", "offline") for action in ("rename", "move")},
+    "expiry-edit": lambda client, graph: case_expiry_edit(client, graph, False),
+    "expiry-placeholder-edit": lambda client, graph: case_expiry_edit(client, graph, True),
     "denied": case_denied,
     "fresh-backup": case_fresh_backup,
     "folder-deleted": case_folder_deleted,

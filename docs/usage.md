@@ -2022,7 +2022,7 @@ Resumable transfers are automatically engaged when:
 
 #### How It Works Internally
 *   **Downloads:** Partial download state is stored as a JSON metadata file, including the online hash, download URL, and byte offset. The file itself is saved with a `.partial` suffix. When detected, this metadata is parsed and the download resumes using HTTP range headers.
-*   **Uploads:** Session uploads use OneDrive Upload Sessions. If interrupted, the session URL and transfer state are persisted. On restart, the client resumes from the remaining byte ranges only if the local file and online destination still match the saved session. If the online file changed, appeared or disappeared, normal conflict handling applies. If the check fails or an older session lacks the destination information, the client discards the session. Any upload still required starts from the beginning. No `--resync` is needed.
+*   **Uploads:** Session uploads use OneDrive Upload Sessions. If interrupted, the session URL and transfer state are persisted. On restart, the client resumes from the remaining byte ranges only if the local file and online destination still match the saved session. A changed eTag is acceptable when the same online item still has the saved size and content hash. A new upload can also resume against its own empty placeholder. Other destination changes go through normal conflict handling. If the check fails or an older session lacks the destination information, the client discards the session. Any upload still required starts from the beginning. No `--resync` is needed.
 
 #### Benefits of Resumable Transfers
 *   Saves bandwidth by avoiding full re-transfer of large files.

@@ -9444,7 +9444,7 @@ class SyncEngine {
 				// Create the upload session using the latest online data 'currentOnlineData' etag
 				try {
 					// create the session
-					uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), targetItemId, currentOnlineItemData.eTag, threadUploadSessionFilePath);
+					uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), targetItemId, currentOnlineJSONData, threadUploadSessionFilePath);
 				} catch (OneDriveException exception) {
 					bool preconditionRecoveryHandled = false;
 
@@ -9473,7 +9473,7 @@ class SyncEngine {
 								if (remoteContentUnchanged) {
 									if (debugLogging) {addLogEntry("Microsoft Graph returned HTTP 412 during modified upload-session creation, but the refreshed remote content identity is unchanged; retrying once: " ~ localFilePath, ["debug"]);}
 									try {
-										uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), targetItemId, refreshedOnlineJSONData["eTag"].str, threadUploadSessionFilePath);
+										uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), targetItemId, refreshedOnlineJSONData, threadUploadSessionFilePath);
 									} catch (OneDriveException retryException) {
 										displayOneDriveErrorMessage(retryException.msg, thisFunctionName);
 									} catch (FileException retryException) {
@@ -12259,7 +12259,7 @@ class SyncEngine {
 				// Attempt to upload the > 4MB file using an upload session for all account types
 				try {
 					// Create the Upload Session
-					uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, fileToUpload, parentItem.driveId, parentItem.id, baseName(fileToUpload), null, null, threadUploadSessionFilePath);
+					uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, fileToUpload, parentItem.driveId, parentItem.id, baseName(fileToUpload), null, JSONValue(null), threadUploadSessionFilePath);
 				} catch (OneDriveException exception) {
 					// An error was responded with - what was it
 					// Default operation if not 408,429,503,504 errors
@@ -12482,7 +12482,7 @@ class SyncEngine {
 	}
 
 	// Create the OneDrive Upload Session
-	JSONValue createSessionForFileUpload(OneDriveApi activeOneDriveApiInstance, string fileToUpload, string parentDriveId, string parentId, string filename, string targetItemId, string eTag, string threadUploadSessionFilePath) {
+	JSONValue createSessionForFileUpload(OneDriveApi activeOneDriveApiInstance, string fileToUpload, string parentDriveId, string parentId, string filename, string targetItemId, JSONValue target, string threadUploadSessionFilePath) {
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -12518,10 +12518,22 @@ class SyncEngine {
 		}
 		localFileLastModifiedTime.fracSecs = Duration.zero;
 
+		// Use the same observation for If-Match and the saved content baseline.
+		// A replacement for a new upload may already have an empty placeholder.
+		string eTag;
+		if (!targetItemId.empty || target.type != JSONType.null_) {
+			if (!uploadTargetAtPath(target, parentDriveId, parentId, filename) ||
+				(!targetItemId.empty && target["id"].str != targetItemId) ||
+				!hasETag(target) || target["eTag"].str.empty) {
+				return JSONValue(null);
+			}
+			eTag = target["eTag"].str;
+		}
+
 		// Construct the fileSystemInfo JSON component needed to create the Upload Session
 		JSONValue fileSystemInfo = [
 				"item": JSONValue([
-					"@microsoft.graph.conflictBehavior": JSONValue("replace"),
+					"@microsoft.graph.conflictBehavior": JSONValue(eTag.empty ? "fail" : "replace"),
 					"fileSystemInfo": JSONValue([
 						"lastModifiedDateTime": localFileLastModifiedTime.toISOExtString()
 					])
@@ -12541,10 +12553,34 @@ class SyncEngine {
 				uploadSession["sourceFileMtime"] = sourceFileMtime;
 				uploadSession["targetDriveId"] = parentDriveId;
 				uploadSession["targetParentId"] = parentId;
-				// Only a new file has no target ID. An existing item without an eTag
-				// is unverified and must never be mistaken for a missing destination.
 				uploadSession["targetItemId"] = targetItemId;
-				uploadSession["targetETag"] = eTag;
+				uploadSession["targetETag"] = targetItemId.empty ? "" : eTag;
+				if (targetItemId.empty) {
+					// Personal can expose an unfinished upload as an empty file.
+					// Only recognise the identity observed at session creation.
+					JSONValue placeholder;
+					if (!readUploadTarget(activeOneDriveApiInstance, parentDriveId, parentId, filename, placeholder) ||
+						(placeholder.type != JSONType.null_ && (!hasFileSize(placeholder) || placeholder["size"].integer != 0 ||
+							(!eTag.empty && placeholder["id"].str != target["id"].str)))) {
+						// An unexpected occupant or failed lookup must not receive a fragment.
+						try {
+							activeOneDriveApiInstance.cancelUploadSession(uploadSession["uploadUrl"].str);
+						} catch (Exception) {
+							// Best effort only. The unverified session is never saved.
+						}
+						return JSONValue(null);
+					}
+					if (placeholder.type != JSONType.null_) {
+						uploadSession["targetPlaceholderId"] = placeholder["id"];
+					}
+				} else if (hasFileSize(target) && target["size"].integer >= 0) {
+					uploadSession["targetSize"] = target["size"];
+					if (hasSHA256Hash(target) && !target["file"]["hashes"]["sha256Hash"].str.empty) {
+						uploadSession["targetSHA256Hash"] = target["file"]["hashes"]["sha256Hash"];
+					} else if (hasQuickXorHash(target) && !target["file"]["hashes"]["quickXorHash"].str.empty) {
+						uploadSession["targetQuickXorHash"] = target["file"]["hashes"]["quickXorHash"];
+					}
+				}
 
 				// Save the complete session state before any fragment upload begins
 				saveSessionFile(threadUploadSessionFilePath, uploadSession);
@@ -12655,42 +12691,85 @@ class SyncEngine {
 		return true;
 	}
 
-	// Startup resumes uploads before applying the online delta. A valid upload URL
-	// only proves that Graph still holds the fragments, not that the target is unchanged.
-	private bool uploadSessionTargetMatches(OneDriveApi api, JSONValue session) {
-		if (!("targetItemId" in session) || session["targetItemId"].type != JSONType.string ||
-			!("targetETag" in session) || session["targetETag"].type != JSONType.string) {
-			return false;
-		}
-		string driveId = session["targetDriveId"].str;
-		string parentId = session["targetParentId"].str;
-		string filename = baseName(session["localPath"].str);
-		string itemId = session["targetItemId"].str;
-		string eTag = session["targetETag"].str;
+	private bool uploadTargetAtPath(JSONValue target, string driveId, string parentId, string filename) {
+		return isFileItem(target) && !("deleted" in target) && hasId(target) && !target["id"].str.empty &&
+			hasName(target) && target["name"].str == filename &&
+			hasParentReferenceId(target) && target["parentReference"]["id"].str == parentId &&
+			hasParentReferenceDriveId(target) && icmp(target["parentReference"]["driveId"].str, driveId) == 0;
+	}
+
+	// Success with a null target means a confirmed missing child. A missing
+	// parent or a different kind of 404 does not establish that the name is free.
+	private bool readUploadTarget(OneDriveApi api, string driveId, string parentId, string filename, out JSONValue target) {
 		try {
-			JSONValue target;
 			try {
 				target = api.getUploadTarget(driveId, parentId, filename);
 			} catch (OneDriveException exception) {
-				// A missing parent can also produce itemNotFound. Only accept a
-				// missing child in a known folder for an originally new file.
-				if (!itemId.empty || !eTag.empty || exception.httpStatusCode != 404 ||
-					exception.error["error"]["code"].str != "itemNotFound") {
+				if (exception.httpStatusCode != 404 || exception.error["error"]["code"].str != "itemNotFound") {
 					return false;
 				}
 				JSONValue parent = api.getPathDetailsById(driveId, parentId);
 				return isFolderItem(parent) && hasId(parent) && parent["id"].str == parentId && !("deleted" in parent);
 			}
-			return !itemId.empty && !eTag.empty && isFileItem(target) && !("deleted" in target) &&
-				hasId(target) && target["id"].str == itemId && hasETag(target) && target["eTag"].str == eTag &&
-				hasName(target) && target["name"].str == filename &&
-				hasParentReferenceId(target) && target["parentReference"]["id"].str == parentId &&
-				hasParentReferenceDriveId(target) && icmp(target["parentReference"]["driveId"].str, driveId) == 0;
+			return uploadTargetAtPath(target, driveId, parentId, filename);
 		} catch (Exception) {
-			// Failed lookup or malformed response. Leave the local bytes and
-			// database baseline for normal conflict handling.
+			// Leave failed lookups and malformed responses to normal reconciliation.
 			return false;
 		}
+	}
+
+	// Opening or cancelling a session can advance the eTag without changing
+	// the bytes. Never accept size alone, or compare hashes of different kinds.
+	private bool uploadSessionTargetMatches(OneDriveApi api, JSONValue session, out JSONValue target) {
+		if (!("targetItemId" in session) || session["targetItemId"].type != JSONType.string ||
+			!("targetETag" in session) || session["targetETag"].type != JSONType.string ||
+			!readUploadTarget(api, session["targetDriveId"].str, session["targetParentId"].str, baseName(session["localPath"].str), target)) {
+			return false;
+		}
+		string itemId = session["targetItemId"].str;
+		string eTag = session["targetETag"].str;
+		if (itemId.empty) {
+			return eTag.empty && (target.type == JSONType.null_ ||
+				("targetPlaceholderId" in session && session["targetPlaceholderId"].type == JSONType.string &&
+				 session["targetPlaceholderId"].str == target["id"].str && hasFileSize(target) && target["size"].integer == 0));
+		}
+		if (target.type == JSONType.null_ || target["id"].str != itemId || eTag.empty ||
+			!hasETag(target) || target["eTag"].str.empty) {
+			return false;
+		}
+		if (target["eTag"].str == eTag) {
+			return true;
+		}
+		if (!("targetSize" in session) || session["targetSize"].type != JSONType.integer ||
+			session["targetSize"].integer < 0 || !hasFileSize(target) || session["targetSize"].integer != target["size"].integer) {
+			return false;
+		}
+		if ("targetSHA256Hash" in session) {
+			return session["targetSHA256Hash"].type == JSONType.string && !session["targetSHA256Hash"].str.empty &&
+				hasSHA256Hash(target) && session["targetSHA256Hash"].str == target["file"]["hashes"]["sha256Hash"].str;
+		}
+		return "targetQuickXorHash" in session && session["targetQuickXorHash"].type == JSONType.string &&
+			!session["targetQuickXorHash"].str.empty && hasQuickXorHash(target) &&
+			session["targetQuickXorHash"].str == target["file"]["hashes"]["quickXorHash"].str;
+	}
+
+	private JSONValue replaceUploadSession(OneDriveApi api, JSONValue session, string sessionPath) {
+		JSONValue target;
+		if (!uploadSessionTargetMatches(api, session, target)) {
+			return JSONValue(null);
+		}
+		// The source may disappear or change during cancellation and lookup.
+		try {
+			long sourceSize;
+			if (!uploadSessionSourceStateMatches(session, sourceSize)) {
+				return JSONValue(null);
+			}
+		} catch (FileException) {
+			return JSONValue(null);
+		}
+		string path = session["localPath"].str;
+		return createSessionForFileUpload(api, path, session["targetDriveId"].str, session["targetParentId"].str,
+			baseName(path), session["targetItemId"].str, target, sessionPath);
 	}
 
 	// Adopt a replacement upload session after the current Microsoft Graph session becomes unusable
@@ -12707,14 +12786,8 @@ class SyncEngine {
 			return false;
 		}
 
-		// The replacement session is now authoritative. Keep client-side targeting metadata already
-		// present in uploadSessionData, but replace all Microsoft Graph session identity/progress data.
-		uploadSessionData["uploadUrl"] = replacementUploadSession["uploadUrl"];
-		uploadSessionData["localPath"] = replacementUploadSession["localPath"];
-		uploadSessionData["sourceFileSize"] = replacementUploadSession["sourceFileSize"];
-		uploadSessionData["sourceFileMtime"] = replacementUploadSession["sourceFileMtime"];
-		uploadSessionData["expirationDateTime"] = replacementUploadSession["expirationDateTime"];
-		uploadSessionData["nextExpectedRanges"] = replacementUploadSession["nextExpectedRanges"];
+		// Adopt the checked eTag and any new placeholder ID together with the URL.
+		uploadSessionData = replacementUploadSession;
 
 		// A newly-created replacement session owns its own byte-range state. Never continue using
 		// the offset from the superseded session; restart from the range requested by this session.
@@ -12866,16 +12939,7 @@ class SyncEngine {
 
 					// Attempt creation of a replacement upload session
 					cancelUploadSessionIfPresent(threadUploadSessionFilePath);
-					newUploadSession = createSessionForFileUpload(
-						activeOneDriveApiInstance,
-						uploadSessionData["localPath"].str,
-						uploadSessionData["targetDriveId"].str,
-						uploadSessionData["targetParentId"].str,
-						baseName(uploadSessionData["localPath"].str),
-						uploadSessionData["targetItemId"].str,
-						uploadSessionData["targetETag"].str,
-						threadUploadSessionFilePath
-					);
+					newUploadSession = replaceUploadSession(activeOneDriveApiInstance, uploadSessionData, threadUploadSessionFilePath);
 
 					// The expired session can no longer be used. Adopt the replacement session as the
 					// authoritative session and restart from the byte range requested by that new session.
@@ -12897,16 +12961,7 @@ class SyncEngine {
 					// Microsoft Graph documents a 404 from an uploadUrl as meaning that the upload
 					// session no longer exists. The entire upload must restart using a new session.
 					if (debugLogging) {addLogEntry("The upload session was not found .... re-create session");}
-					newUploadSession = createSessionForFileUpload(
-						activeOneDriveApiInstance,
-						uploadSessionData["localPath"].str,
-						uploadSessionData["targetDriveId"].str,
-						uploadSessionData["targetParentId"].str,
-						baseName(uploadSessionData["localPath"].str),
-						uploadSessionData["targetItemId"].str,
-						uploadSessionData["targetETag"].str,
-						threadUploadSessionFilePath
-					);
+					newUploadSession = replaceUploadSession(activeOneDriveApiInstance, uploadSessionData, threadUploadSessionFilePath);
 
 					// Do not retry the failed fragment against a fresh session using the old session's
 					// offset. Make the replacement session authoritative and restart from its own range.
@@ -18213,7 +18268,8 @@ class SyncEngine {
 			uploadFileOneDriveApiInstance = new OneDriveApi(appConfig);
 			uploadFileOneDriveApiInstance.initialise();
 			scope(exit) uploadFileOneDriveApiInstance.releaseCurlEngine();
-			if (!uploadSessionTargetMatches(uploadFileOneDriveApiInstance, jsonItemToResume)) {
+			JSONValue target;
+			if (!uploadSessionTargetMatches(uploadFileOneDriveApiInstance, jsonItemToResume, target)) {
 				if (!dryRun) {
 					discardUploadSession(threadUploadSessionFilePath);
 				}
