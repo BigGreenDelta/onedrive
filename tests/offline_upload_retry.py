@@ -56,6 +56,8 @@ class Graph:
         self.refused: list[tuple[str, str, int]] = []
         self.deleted: dict[str, dict] = {}
         self.sessions: dict[str, dict] = {}
+        self.expire_once = 0
+        self.on_delta = None
         self.unhandled: list[str] = []
         self.counter = 100
         self.items[ROOT] = {
@@ -173,6 +175,8 @@ def handler(graph: Graph) -> type[BaseHTTPRequestHandler]:
                     if status == 0:
                         self.close_connection = True
                         return self.connection.shutdown(socket.SHUT_RDWR)
+                    if status == 403 and path.startswith("/upload/"):
+                        return self.error(status, "accessDenied", "Access denied")
                     return self.error(status, "invalidRequest", MALFORMED)
             if self.command == "HEAD":
                 return self.reply(200)
@@ -207,6 +211,9 @@ def handler(graph: Graph) -> type[BaseHTTPRequestHandler]:
                     graph.delete(item["id"])
                     return self.reply(204)
                 if rest == "/delta":
+                    if graph.on_delta:
+                        graph.on_delta()
+                        graph.on_delta = None
                     start = int(urllib.parse.parse_qs(query).get("token", ["0"])[0])
                     changed = [graph.items.get(key) or graph.deleted[key] for key in dict.fromkeys(graph.changes[start:])]
                     link = f"https://graph.microsoft.com/v1.0{base}/items/{ROOT}/delta?token={len(graph.changes)}"
@@ -217,6 +224,9 @@ def handler(graph: Graph) -> type[BaseHTTPRequestHandler]:
                     return self.reply(200, graph.content[item["id"]])
                 if rest == "/content" and self.command == "PUT":
                     return self.reply(200, graph.put(item["parentReference"]["id"], item["name"], data))
+                if (match := re.fullmatch(r":/(.+)", rest)) and self.command == "GET":
+                    child = graph.child(item["id"], match[1])
+                    return self.reply(200, child) if child else self.error(404, "itemNotFound", "Item not found")
                 if (match := re.fullmatch(r":/(.+):/createUploadSession", rest)) and self.command == "POST":
                     graph.counter += 1
                     key = f"s{graph.counter}"
@@ -241,6 +251,12 @@ def handler(graph: Graph) -> type[BaseHTTPRequestHandler]:
             if self.command == "DELETE":
                 del graph.sessions[key]
                 return self.reply(204)
+            if graph.expire_once:
+                status, graph.expire_once = graph.expire_once, 0
+                if status == 403:
+                    return self.error(403, "accessDenied", "Access denied")
+                del graph.sessions[key]
+                return self.error(404, "itemNotFound", "The upload session was not found")
             start, total = re.fullmatch(r"bytes (\d+)-\d+/(\d+)", self.headers["Content-Range"]).groups()
             if int(start) != len(session["data"]):
                 return self.error(416, "invalidRange", "The fragment does not follow the last one")
@@ -555,6 +571,121 @@ def case_session(client: Client, graph: Graph) -> None:
     check(not graph.attempts("POST", "createUploadSession", restarted), "in the session that was interrupted")
 
 
+def case_resume(client: Client, graph: Graph, change: str) -> None:
+    """Crash after one accepted fragment, then change the destination while Linux is off."""
+    docs = graph.put(ROOT, "docs", None)["id"]
+    path = client.sync / "docs/large.bin"
+    local = os.urandom(11_000_000)
+    online = b"newer online version"
+    if change not in ("created", "new", "bad-404"):
+        graph.put(docs, path.name, b"baseline", "2020-01-01T00:00:00Z")
+    first_cycle(client)
+    graph.refused = [("PUT", " bytes 10485760-", 0)]
+    replacement = change in ("replace-403", "replace-404")
+    if replacement:
+        graph.expire_once = int(change[-3:])
+    path.write_bytes(local)
+    wait_for(lambda: len(graph.attempts("PUT", "/upload/")) >= (3 if replacement else 2), "second fragment interrupted", 60)
+    client.kill()
+    if replacement:
+        check(len(graph.attempts("POST", "createUploadSession")) == 2 and len(graph.sessions) == 1,
+              "one replacement session superseded the expired URL")
+    key, = graph.sessions
+    check(graph.sessions[key]["data"] == local[:10485760] and client.session_files() == 1,
+          "one fragment and one saved session")
+    graph.refused = []
+    if change == "legacy":
+        state, = client.confdir.glob("session_upload.*")
+        saved = json.loads(state.read_text())
+        saved.pop("targetItemId", None)
+        saved.pop("targetETag", None)
+        state.write_text(json.dumps(saved))
+    elif change in ("error", "bad-404"):
+        graph.refused = [("GET", f"/items/{docs}:/large.bin", 400 if change == "error" else 404)]
+        graph.put(docs, path.name, online, "2099-01-01T00:00:00Z")
+    elif change == "deleted":
+        graph.delete(graph.child(docs, path.name)["id"])
+    elif not replacement and change not in ("unchanged", "new"):
+        graph.put(docs, path.name, online, "2099-01-01T00:00:00Z")
+    expected = graph.child(docs, path.name)
+    identity = (expected["id"], expected["eTag"]) if expected else None
+    restart = time.time()
+    first_cycle(client)
+    resumed = graph.attempts("PUT", f"/upload/{key}", restart)
+    check(not graph.sessions and not client.session_files(), "no stale session remains")
+    if change in ("changed", "created", "deleted", "error", "bad-404"):
+        current = graph.child(docs, path.name)
+        check(graph.data("docs/large.bin") == (online if expected else None),
+              f"online change survives (extra fragments in old session: {len(resumed)})")
+        check(((current["id"], current["eTag"]) if current else None) == identity, "online identity and version preserved")
+        check((path.read_bytes() == online) if expected else not path.exists(), "online change applied locally")
+        backups = list(path.parent.glob("large-*-safeBackup-*.bin"))
+        check(len(backups) == 1 and backups[0].read_bytes() == local, "local edit preserved separately")
+    else:
+        check(graph.data("docs/large.bin") == local, "local edit uploaded")
+    if replacement or change in ("unchanged", "new"):
+        check(len(resumed) == 1 and not graph.attempts("POST", "createUploadSession", restart),
+              "same session finished with one remaining fragment")
+    else:
+        check(not resumed and graph.attempts("DELETE", f"/upload/{key}", restart), "old session cancelled without a PUT")
+
+
+def case_denied(client: Client, graph: Graph) -> None:
+    graph.put(ROOT, "docs", None)
+    first_cycle(client)
+    graph.refused = [("PUT", "/upload/", 403)]
+    local = os.urandom(6_000_000)
+    (client.sync / "docs/denied.bin").write_bytes(local)
+    wait_for(lambda: client.unresolved() == 1 or len(graph.attempts("POST", "createUploadSession")) >= 4,
+             "fragment refusals received", 60)
+    attempts = len(graph.attempts("POST", "createUploadSession"))
+    if attempts > 2:
+        client.kill()
+    check(attempts <= 2 and client.unresolved() == 1, f"one failure after at most one replacement ({attempts} sessions)")
+    next_cycle(client)
+    check(client.cycle().get("result") == "partial_failure" and client.cycle().get("upload_failures") == 1,
+          "next cycle ends with one failed file")
+    check(not graph.sessions and not client.session_files(), "no refused sessions left")
+    graph.refused = []
+    next_cycle(client)
+    check(graph.data("docs/denied.bin") == local and client.unresolved() == 0, "next retry succeeds")
+
+
+def case_fresh_backup(client: Client, graph: Graph) -> None:
+    docs = graph.put(ROOT, "docs", None)["id"]
+    names = ("edit", "deleted", "excluded")
+    for name in names:
+        graph.put(docs, f"{name}.txt", b"baseline", "2020-01-01T00:00:00Z")
+    with (client.confdir / "config").open("a") as config:
+        config.write('skip_file = "~*|.~*|*.tmp|*.swp|*.partial|excluded-*-safeBackup-*"\n')
+    first_cycle(client)
+
+    # Save during the delta request, before the watcher can try the edit under its old name.
+    def edit():
+        for name in names:
+            (client.sync / f"docs/{name}.txt").write_bytes(name.encode())
+
+    graph.on_delta = edit
+    graph.delete(graph.child(docs, "deleted.txt")["id"])
+    for name in ("edit", "excluded"):
+        graph.put(docs, f"{name}.txt", b"online edit", "2099-01-01T00:00:00Z")
+    graph.refused = [("GET", "safeBackup", 400)]
+    next_cycle(client)
+    backups = {}
+    for name in names:
+        paths = list((client.sync / "docs").glob(f"{name}-*-safeBackup-*.txt"))
+        check(len(paths) == 1 and paths[0].read_bytes() == name.encode(), f"{name} preserved")
+        backups[name] = f"docs/{paths[0].name}"
+    check(client.unresolved() == 2, "only the two included backups count without a previous failure")
+    graph.refused = []
+    next_cycle(client)
+    for name in ("edit", "deleted"):
+        check(graph.data(backups[name]) == name.encode(), f"{name} backup uploaded on the next cycle")
+    check(client.unresolved() == 0 and graph.data(backups["excluded"]) is None, "excluded backup stays local")
+    check(graph.data("docs/edit.txt") == b"online edit", "online change survives")
+    check(graph.data("docs/deleted.txt") is None, "online deletion survives")
+
+
 def case_folder_deleted(client: Client, graph: Graph) -> None:
     """Files that exist only locally survive the online deletion of their folder."""
     folders = {name: graph.put(ROOT, name, None)["id"] for name in ("first", "second")}
@@ -627,6 +758,11 @@ CASES = {
     "online-rename": case_online_rename,
     "backup": case_backup,
     "session": case_session,
+    **{f"resume-{change}": lambda client, graph, change=change: case_resume(client, graph, change)
+       for change in ("changed", "created", "deleted", "unchanged", "new", "error", "bad-404", "legacy",
+                      "replace-403", "replace-404")},
+    "denied": case_denied,
+    "fresh-backup": case_fresh_backup,
     "folder-deleted": case_folder_deleted,
 }
 
@@ -634,7 +770,7 @@ CASES = {
 def inside(binary: str, work: Path, case: str) -> int:
     graph = Graph()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    context.load_cert_chain(work / "cert.pem", work / "key.pem")
+    context.load_cert_chain(work / "cert.pem", "/proc/self/fd/0")
     server = ThreadingHTTPServer(("127.0.0.1", 443), handler(graph))
     server.daemon_threads = True
     server.socket = context.wrap_socket(server.socket, server_side=True)
@@ -658,10 +794,10 @@ def run(binary: str, case: str) -> int:
     bundle = os.environ.get("CA_BUNDLE") or subprocess.check_output(["curl-config", "--ca"], text=True).strip()
     work = Path(tempfile.mkdtemp(prefix="onedrive-offline-"))
     try:
-        # A throwaway certificate for the stand-in; it replaces the CA file inside the sandbox only
-        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=offline",
+        # Only the public certificate goes in the sandbox. Pipe the temporary key to the server.
+        cert = subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2", "-subj", "/CN=offline",
                         "-addext", "subjectAltName=" + ",".join(f"DNS:{host}" for host in HOSTS),
-                        "-keyout", str(work / "key.pem"), "-out", str(work / "cert.pem")],
+                        "-keyout", "/dev/stdout", "-out", str(work / "cert.pem")],
                        check=True, capture_output=True)
         (work / "hosts").write_text("127.0.0.1 localhost " + " ".join(HOSTS) + "\n")
         result = subprocess.run([
@@ -671,7 +807,7 @@ def run(binary: str, case: str) -> int:
             "--ro-bind", str(work / "cert.pem"), os.path.realpath(bundle),
             "--clearenv", "--setenv", "HOME", str(work), "--setenv", "PATH", "/usr/bin:/bin", "--chdir", str(work),
             sys.executable, "-u", str(Path(__file__).resolve()), "--inside", binary, str(work), case],
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            input=cert.stdout.decode("ascii"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         print(f"\n=== {case} ===\n{result.stdout}", end="", flush=True)
         return result.returncode
     finally:

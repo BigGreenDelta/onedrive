@@ -1160,6 +1160,96 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
 
         return self._scenario_pass(scenario_id, description, artifacts, details)
 
+    def _run_upload_target_change_scenario(
+        self, context: E2EContext, root_name: str, work: Path, logs: Path
+    ) -> ScenarioResult:
+        scenario_id = "RT-0006"
+        description = "online edit during an interrupted modified upload"
+        relative = f"{root_name}/{scenario_id}"
+        filename = "session-target-change.bin"
+        artifacts = []
+        details = {"relative": relative}
+        reset_directory(work)
+        reset_directory(logs)
+
+        def fail(reason: str) -> ScenarioResult:
+            return self._scenario_fail(scenario_id, description, reason, artifacts, details)
+
+        def command(client: str) -> list[str]:
+            return [context.onedrive_bin, "--sync", "--verbose", "--single-directory", relative,
+                    "--confdir", str(work / client / "conf")]
+
+        def outputs(phase: str) -> tuple[Path, Path]:
+            stdout, stderr = logs / f"{phase}.out", logs / f"{phase}.err"
+            artifacts.extend([str(stdout), str(stderr)])
+            return stdout, stderr
+
+        def sync(client: str, phase: str, *flags: str) -> CommandResult:
+            result = self._run_and_capture(context, f"{scenario_id} {phase}", command(client) + list(flags), *outputs(phase))
+            details[phase] = result.returncode
+            return result
+
+        for client in ("original", "peer", "verify"):
+            conf = work / client / "conf"
+            root = work / client / "sync"
+            reset_directory(root)
+            context.bootstrap_config_dir(conf)
+            self._write_config(conf / "config", root, logs / client, ['file_fragment_size = "10"'])
+
+        local = work / "original" / "sync" / relative / filename
+        peer = work / "peer" / "sync" / relative / filename
+        verified = work / "verify" / "sync" / relative / filename
+        write_text_file(local, "baseline\n")
+        if sync("original", "seed").returncode or sync("peer", "pull").returncode:
+            return fail("Could not establish the shared baseline")
+        if not peer.is_file() or peer.read_bytes() != local.read_bytes():
+            return fail("The second client did not receive the baseline file")
+
+        # Keep the edit distinct from the whole-second timestamp of the seed.
+        time.sleep(1.1)
+        self._create_large_file(local, self.LARGE_FILE_SIZE, b"L")
+        local_hash = self._sha256_file(local)
+        app_log = self._phase_app_log_file(logs / "original")
+        app_log.unlink(missing_ok=True)
+        code, stdout, stderr, reached, progress = self._interrupt_process_at_transfer_threshold(
+            context, scenario_id, command("original"), *outputs("interrupt"), app_log, filename,
+            self.INTERRUPT_THRESHOLD_PERCENT, self.TRANSFER_WAIT_TIMEOUT, self.PROCESS_EXIT_TIMEOUT,
+        )
+        details.update(interrupt=code, progress=progress)
+        accepted, crash = self._phase1_interruption_acceptable(stdout + stderr, code)
+        conf = work / "original" / "conf"
+        sessions = self._find_resumable_state_files(conf, ["session_upload.*"])
+        if not reached or not accepted or crash or code in (-11, 139) or len(sessions) != 1:
+            return fail("No interrupted upload with a single saved session")
+        # Do not copy the pre-authorised upload URL into the test artefacts.
+        try:
+            saved = json.loads(Path(sessions[0]).read_text(encoding="utf-8"))
+            offset = int(str(saved["nextExpectedRanges"][0]).split("-", 1)[0])
+        except (OSError, ValueError, KeyError, IndexError, TypeError):
+            return fail("Could not read the saved session offset")
+        details["offset"] = offset
+        if not 0 < offset < self.LARGE_FILE_SIZE:
+            return fail("The session had no partial transfer to resume")
+
+        online = b"edit from the other client\n"
+        peer.write_bytes(online)
+        if sync("peer", "edit").returncode:
+            return fail("The second client could not upload its edit")
+        result = sync("original", "restart")
+        if result.returncode or self._find_resumable_state_files(conf, ["session_upload.*"]):
+            return fail("Restart failed or left stale upload state")
+        if sync("verify", "verify", "--download-only", "--resync", "--resync-auth").returncode:
+            return fail("Independent download failed")
+        for path in (local, verified):
+            backups = list(path.parent.glob("session-target-change-*-safeBackup-*.bin"))
+            if not path.is_file() or path.read_bytes() != online:
+                return fail(f"Peer edit missing at {path}")
+            if len(backups) != 1 or self._sha256_file(backups[0]) != local_hash:
+                return fail(f"Original local edit missing from the backup beside {path}")
+        if "Cancelling invalid Microsoft OneDrive upload session" not in result.stdout + result.stderr:
+            return fail("Restart did not attempt to cancel the stale session")
+        return self._scenario_pass(scenario_id, description, artifacts, details)
+
     def _run_download_resume_scenario(
         self,
         context: E2EContext,
@@ -3612,6 +3702,11 @@ class TestCase0021ResumableTransfersValidation(E2ETestCase):
                     upload_source_change_state_dir,
                 )
             )
+
+        if context.should_run_scenario(self.case_id, "RT-0006"):
+            results.append(self._run_upload_target_change_scenario(
+                context, root_name, case_work_dir / "rt0006-upload-target", case_log_dir / "rt0006-upload-target"
+            ))
 
         failed = [result for result in results if not result.passed]
         artifacts: list[str] = []

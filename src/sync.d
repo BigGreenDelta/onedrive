@@ -466,10 +466,13 @@ class SyncEngine {
 		// Compares the content, not only the timestamp, with the last version known to be online
 		handleLocalFileTrigger(knownFiles);
 
-		// Neither uploaded nor failed again: removed locally, excluded, or equal to the online file
+		// Neither uploaded nor failed again: removed locally, excluded, or equal to the online file.
+		// A backup created during this pass was not part of the sorted list we tried.
 		if (exitHandlerTriggered) return;
 		foreach (path; uploadsDueForRetry()) {
-			clearFileUploadFailure(path);
+			if (assumeSorted(due).contains(path)) {
+				clearFileUploadFailure(path);
+			}
 		}
 	}
 
@@ -500,8 +503,16 @@ class SyncEngine {
 		safeBackup(path, dryRun, bypassDataPreservation, renamedPath);
 		if (!renamedPath.empty) {
 			notifyExpectedLocalMove(to!string(path), renamedPath);
-			// The backup now holds the edit that was waiting for its upload
 			renameFileUploadFailures(to!string(path), renamedPath);
+			queueNewBackupForUpload(renamedPath);
+		}
+	}
+
+	// The monitor suppresses our own moves and arrivals. A local edit may
+	// have reached preservation before the watcher ever attempted to upload it.
+	private void queueNewBackupForUpload(string path) {
+		if (!dryRun && appConfig.getValueBool("monitor") && !appConfig.getValueBool("download_only")) {
+			queueKeptFileForUpload(path);
 		}
 	}
 
@@ -546,6 +557,10 @@ class SyncEngine {
 		// The canonical path is about to get the online version. An edit that was waiting for its
 		// upload is only in the backup from now on, so the backup is what has to be uploaded.
 		renameFileUploadFailures(to!string(path), backupPath);
+		// Independent snapshots are uploaded directly by the conflict handler.
+		if (!requireIndependentSnapshot) {
+			queueNewBackupForUpload(backupPath);
+		}
 		return true;
 	}
 
@@ -6149,8 +6164,8 @@ class SyncEngine {
 		return true;
 	}
 
-	// Fork: this file was kept when its folder was deleted online. It is due for an upload in this
-	// --monitor cycle, which creates the folder again.
+	// Fork: offer the preserved file to the next filtered monitor scan. Keep
+	// any existing retry deadline if it was already tried in this cycle.
 	private void queueKeptFileForUpload(string path) {
 		fileUploadFailureMutex.lock();
 		scope(exit) fileUploadFailureMutex.unlock();
@@ -9428,7 +9443,7 @@ class SyncEngine {
 				// Create the upload session using the latest online data 'currentOnlineData' etag
 				try {
 					// create the session
-					uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), currentOnlineItemData.eTag, threadUploadSessionFilePath);
+					uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), targetItemId, currentOnlineItemData.eTag, threadUploadSessionFilePath);
 				} catch (OneDriveException exception) {
 					bool preconditionRecoveryHandled = false;
 
@@ -9457,7 +9472,7 @@ class SyncEngine {
 								if (remoteContentUnchanged) {
 									if (debugLogging) {addLogEntry("Microsoft Graph returned HTTP 412 during modified upload-session creation, but the refreshed remote content identity is unchanged; retrying once: " ~ localFilePath, ["debug"]);}
 									try {
-										uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), refreshedOnlineJSONData["eTag"].str, threadUploadSessionFilePath);
+										uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, localFilePath, targetDriveId, targetParentId, baseName(localFilePath), targetItemId, refreshedOnlineJSONData["eTag"].str, threadUploadSessionFilePath);
 									} catch (OneDriveException retryException) {
 										displayOneDriveErrorMessage(retryException.msg, thisFunctionName);
 									} catch (FileException retryException) {
@@ -12243,7 +12258,7 @@ class SyncEngine {
 				// Attempt to upload the > 4MB file using an upload session for all account types
 				try {
 					// Create the Upload Session
-					uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, fileToUpload, parentItem.driveId, parentItem.id, baseName(fileToUpload), null, threadUploadSessionFilePath);
+					uploadSessionData = createSessionForFileUpload(uploadFileOneDriveApiInstance, fileToUpload, parentItem.driveId, parentItem.id, baseName(fileToUpload), null, null, threadUploadSessionFilePath);
 				} catch (OneDriveException exception) {
 					// An error was responded with - what was it
 					// Default operation if not 408,429,503,504 errors
@@ -12466,7 +12481,7 @@ class SyncEngine {
 	}
 
 	// Create the OneDrive Upload Session
-	JSONValue createSessionForFileUpload(OneDriveApi activeOneDriveApiInstance, string fileToUpload, string parentDriveId, string parentId, string filename, string eTag, string threadUploadSessionFilePath) {
+	JSONValue createSessionForFileUpload(OneDriveApi activeOneDriveApiInstance, string fileToUpload, string parentDriveId, string parentId, string filename, string targetItemId, string eTag, string threadUploadSessionFilePath) {
 		// Function Start Time
 		SysTime functionStartTime;
 		string logKey;
@@ -12513,7 +12528,7 @@ class SyncEngine {
 			];
 
 		// Try to create the upload session for this file
-		uploadSession = activeOneDriveApiInstance.createUploadSession(parentDriveId, parentId, filename, eTag, fileSystemInfo);
+		uploadSession = activeOneDriveApiInstance.createUploadSession(parentDriveId, parentId, filename, eTag.empty ? null : eTag, fileSystemInfo);
 
 		if (uploadSession.type() == JSONType.object) {
 			// a valid session object was created
@@ -12525,6 +12540,10 @@ class SyncEngine {
 				uploadSession["sourceFileMtime"] = sourceFileMtime;
 				uploadSession["targetDriveId"] = parentDriveId;
 				uploadSession["targetParentId"] = parentId;
+				// Only a new file has no target ID. An existing item without an eTag
+				// is unverified and must never be mistaken for a missing destination.
+				uploadSession["targetItemId"] = targetItemId;
+				uploadSession["targetETag"] = eTag;
 
 				// Save the complete session state before any fragment upload begins
 				saveSessionFile(threadUploadSessionFilePath, uploadSession);
@@ -12633,6 +12652,44 @@ class SyncEngine {
 		}
 
 		return true;
+	}
+
+	// Startup resumes uploads before applying the online delta. A valid upload URL
+	// only proves that Graph still holds the fragments, not that the target is unchanged.
+	private bool uploadSessionTargetMatches(OneDriveApi api, JSONValue session) {
+		if (!("targetItemId" in session) || session["targetItemId"].type != JSONType.string ||
+			!("targetETag" in session) || session["targetETag"].type != JSONType.string) {
+			return false;
+		}
+		string driveId = session["targetDriveId"].str;
+		string parentId = session["targetParentId"].str;
+		string filename = baseName(session["localPath"].str);
+		string itemId = session["targetItemId"].str;
+		string eTag = session["targetETag"].str;
+		try {
+			JSONValue target;
+			try {
+				target = api.getUploadTarget(driveId, parentId, filename);
+			} catch (OneDriveException exception) {
+				// A missing parent can also produce itemNotFound. Only accept a
+				// missing child in a known folder for an originally new file.
+				if (!itemId.empty || !eTag.empty || exception.httpStatusCode != 404 ||
+					exception.error["error"]["code"].str != "itemNotFound") {
+					return false;
+				}
+				JSONValue parent = api.getPathDetailsById(driveId, parentId);
+				return isFolderItem(parent) && hasId(parent) && parent["id"].str == parentId && !("deleted" in parent);
+			}
+			return !itemId.empty && !eTag.empty && isFileItem(target) && !("deleted" in target) &&
+				hasId(target) && target["id"].str == itemId && hasETag(target) && target["eTag"].str == eTag &&
+				hasName(target) && target["name"].str == filename &&
+				hasParentReferenceId(target) && target["parentReference"]["id"].str == parentId &&
+				hasParentReferenceDriveId(target) && icmp(target["parentReference"]["driveId"].str, driveId) == 0;
+		} catch (Exception) {
+			// Failed lookup or malformed response. Leave the local bytes and
+			// database baseline for normal conflict handling.
+			return false;
+		}
 	}
 
 	// Adopt a replacement upload session after the current Microsoft Graph session becomes unusable
@@ -12789,8 +12846,16 @@ class SyncEngine {
 					continue;
 				}
 
+				// Keep one immediate replacement for expired sessions (#3355, #3859).
+				// Repeated refusals must reach the normal per-file retry queue.
+				bool accessDenied = exception.httpStatusCode == 403 && (exception.msg.canFind("accessDenied") || exception.msg.canFind("You do not have authorization to access the file"));
+				if ((accessDenied || exception.httpStatusCode == 404) && newUploadSession.type == JSONType.object) {
+					discardUploadSession(threadUploadSessionFilePath);
+					return JSONValue(null);
+				}
+
 				// Issue #3355: https://github.com/abraunegg/onedrive/issues/3355
-				if (exception.httpStatusCode == 403 && (exception.msg.canFind("accessDenied") || exception.msg.canFind("You do not have authorization to access the file"))) {
+				if (accessDenied) {
 					addLogEntry("ERROR: Upload session has expired (403 - Access Denied)");
 					addLogEntry("Probable Cause: The 'tempauth' token embedded in the upload URL has most likely expired.");
 					addLogEntry("                Microsoft issues this token when the upload session is first created. It cannot be refreshed, extended, or queried for its expiry time.");
@@ -12799,13 +12864,15 @@ class SyncEngine {
 					addLogEntry("                A new upload session will now be created. Upload will restart from the beginning using the new session URL and new 'tempauth' token.");
 
 					// Attempt creation of a replacement upload session
+					cancelUploadSessionIfPresent(threadUploadSessionFilePath);
 					newUploadSession = createSessionForFileUpload(
 						activeOneDriveApiInstance,
 						uploadSessionData["localPath"].str,
 						uploadSessionData["targetDriveId"].str,
 						uploadSessionData["targetParentId"].str,
 						baseName(uploadSessionData["localPath"].str),
-						null,
+						uploadSessionData["targetItemId"].str,
+						uploadSessionData["targetETag"].str,
 						threadUploadSessionFilePath
 					);
 
@@ -12835,7 +12902,8 @@ class SyncEngine {
 						uploadSessionData["targetDriveId"].str,
 						uploadSessionData["targetParentId"].str,
 						baseName(uploadSessionData["localPath"].str),
-						null,
+						uploadSessionData["targetItemId"].str,
+						uploadSessionData["targetETag"].str,
 						threadUploadSessionFilePath
 					);
 
@@ -18139,6 +18207,18 @@ class SyncEngine {
 			string localPathToResume = jsonItemToResume["localPath"].str;
 			long thisFileSizeLocal;
 
+			// Check the destination first so a slow lookup cannot invalidate
+			// the final local source check before the next fragment is read.
+			uploadFileOneDriveApiInstance = new OneDriveApi(appConfig);
+			uploadFileOneDriveApiInstance.initialise();
+			scope(exit) uploadFileOneDriveApiInstance.releaseCurlEngine();
+			if (!uploadSessionTargetMatches(uploadFileOneDriveApiInstance, jsonItemToResume)) {
+				if (!dryRun) {
+					discardUploadSession(threadUploadSessionFilePath);
+				}
+				continue;
+			}
+
 			// Revalidate the source immediately before this parallel worker resumes the
 			// Microsoft upload session. This closes the normal validation-to-worker race
 			// without changing the upload/reconciliation architecture.
@@ -18196,20 +18276,12 @@ class SyncEngine {
 				continue;
 			}
 
-			// Create a new API instance
-			uploadFileOneDriveApiInstance = new OneDriveApi(appConfig);
-			uploadFileOneDriveApiInstance.initialise();
-
 			// Try to resume the session upload using the provided data
 			try {
 				uploadResponse = performSessionFileUpload(uploadFileOneDriveApiInstance, thisFileSizeLocal, jsonItemToResume, threadUploadSessionFilePath);
 			} catch (OneDriveException exception) {
 				writeln("CODING TO DO: Handle an exception when performing a resume session upload");
 			}
-
-			// OneDrive API Instance Cleanup - Shutdown API, free curl object and memory
-			uploadFileOneDriveApiInstance.releaseCurlEngine();
-			uploadFileOneDriveApiInstance = null;
 
 			// Was the response from the OneDrive API a valid JSON item?
 			if (uploadResponse.type() == JSONType.object) {
@@ -18228,6 +18300,7 @@ class SyncEngine {
 					saveItem(uploadResponse);
 				}
 			} else {
+				recordFileUploadFailure(localPathToResume);
 				// No valid response was returned
 				addLogEntry("CODING TO DO: what to do when session upload resumption JSON data is not valid ... nothing ? error message ?");
 			}

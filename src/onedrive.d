@@ -1206,6 +1206,13 @@ class OneDriveApi {
 		return get(url);
 	}
 
+	// Address the same child as createUploadSession, including in a shared drive
+	// where the local path need not be relative to the root of the target drive.
+	JSONValue getUploadTarget(string driveId, string parentId, string filename) {
+		string url = driveByIdUrl ~ driveId ~ "/items/" ~ parentId ~ ":/" ~ encodeComponent(filename);
+		return get(url ~ "?select=id,name,eTag,parentReference,file,deleted");
+	}
+
 	// Return the details of the specified item based on its driveID and itemID
 	// https://docs.microsoft.com/en-us/onedrive/developer/rest-api/api/driveitem_get
 	JSONValue getPathDetailsById(string driveId, string id) {

@@ -475,7 +475,12 @@ The client can use:
 
 `force_session_upload` forces the session path. The `--upload-only --local-first` combination also forces session upload where required by the current timestamp-preservation policy.
 
-Upload sessions retain resumable state so interrupted transfers can be recovered when the source file still matches the state from which the session was created.
+Startup processes interrupted uploads before online reconciliation. A saved upload URL and byte range establish where the transfer stopped. The worker also checks that both ends still match the original session.
+
+* The destination is looked up by drive, parent and filename. An existing file must retain its item ID and eTag. For a new file, Graph must still report the child missing under a valid parent.
+* The local source must retain its size and full-precision modification time.
+
+If either check fails, the client attempts to cancel the session and removes its saved state. Normal reconciliation then evaluates the local edit against the existing database baseline and online state. A replacement URL after a fragment refusal retains the original destination information. The client allows one immediate replacement per attempt for an expired or missing session (HTTP 403 or 404). Further refusals go through normal upload failure handling.
 
 ### Post-upload metadata and SharePoint enrichment
 
