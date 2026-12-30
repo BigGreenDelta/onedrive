@@ -58,6 +58,7 @@ class Graph:
         self.sessions: dict[str, dict] = {}
         self.expire_once = 0
         self.change_etag = False
+        self.short_drive_id = False
         self.placeholder = False
         self.keep_placeholder = False
         self.preconditions: list[tuple[str | None, str | None]] = []
@@ -143,6 +144,9 @@ def handler(graph: Graph) -> type[BaseHTTPRequestHandler]:
             pass
 
         def reply(self, status: int, body: dict | bytes = b"") -> None:
+            # Personal item responses can omit the leading zero of the drive ID (#3072).
+            if graph.short_drive_id and isinstance(body, dict) and "parentReference" in body:
+                body = {**body, "parentReference": {**body["parentReference"], "driveId": DRIVE[1:]}}
             data = body if isinstance(body, bytes) else json.dumps(body).encode()
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
@@ -712,6 +716,22 @@ def case_relocation(client: Client, graph: Graph, interrupted: bool, move: bool)
     check(not any(p.is_file() for p in client.sync.rglob("*")), "no spurious local backup or resurrected file")
 
 
+def case_short_drive(client: Client, graph: Graph, kind: str) -> None:
+    docs = graph.put(ROOT, "docs", None)["id"]
+    path = client.sync / "docs/large.bin"
+    if kind == "existing":
+        graph.put(docs, path.name, b"baseline", "2020-01-01T00:00:00Z")
+    first_cycle(client)
+    graph.placeholder = kind == "placeholder"
+    graph.short_drive_id = True
+    local = os.urandom(6_000_000)
+    path.write_bytes(local)
+    wait_for(lambda: graph.data("docs/large.bin") == local or client.unresolved() > 0,
+             "monitor attempted the large upload", 45)
+    check(graph.data("docs/large.bin") == local, "large file uploaded with a short Personal drive ID")
+    check(len(graph.attempts("POST", "createUploadSession")) == 1, "one upload session created")
+
+
 def case_resume(client: Client, graph: Graph, change: str) -> None:
     """Crash after one accepted fragment, then change the destination while Linux is off."""
     docs = graph.put(ROOT, "docs", None)["id"]
@@ -725,9 +745,11 @@ def case_resume(client: Client, graph: Graph, change: str) -> None:
         graph.put(docs, path.name, b"baseline", "2020-01-01T00:00:00Z")
     first_cycle(client)
     replacement = int(change[-3:]) if change.endswith(("-403", "-404")) and change != "bad-404" else 0
-    should_resume = replacement or change in ("unchanged", "new") or graph.change_etag or graph.placeholder
+    should_resume = replacement or change in ("unchanged", "new", "drive15") or graph.change_etag or graph.placeholder
     key = interrupt_upload(client, graph, path, local, replacement)
-    if change == "legacy":
+    if change == "drive15":
+        graph.short_drive_id = True
+    elif change == "legacy":
         state, = client.confdir.glob("session_upload.*")
         saved = json.loads(state.read_text())
         saved.pop("targetItemId", None)
@@ -887,6 +909,9 @@ def case_folder_deleted(client: Client, graph: Graph) -> None:
 
 
 CASES = {
+    **{f"drive15-{kind}": lambda client, graph, kind=kind: case_short_drive(client, graph, kind)
+       for kind in ("existing", "new", "placeholder")},
+    "resume-drive15": lambda client, graph: case_resume(client, graph, "drive15"),
     "retry": case_retry,
     "invalid-name": case_invalid_name,
     "online-rename": case_online_rename,

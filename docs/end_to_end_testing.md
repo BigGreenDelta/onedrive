@@ -171,6 +171,7 @@ Where the objective is already covered, prefer adding a named scenario with expl
 
 `tests/offline_upload_retry.py` needs no account. It runs the built client in `--monitor` mode against a small in-memory stand-in for Microsoft Graph, inside `bwrap` with no network, a read-only root filesystem and a temporary `HOME`. The stand-in refuses uploads with an HTTP error and the test checks that each refused file is tried once per cycle, is counted in `monitor-status.json` until it is uploaded or gone, and is found again after a restart of the client. More cases check that a waiting file is not lost when the client itself renames it or keeps it as a `safeBackup` copy, that a refused upload session is not resumed later while an interrupted one is, and that files which exist only locally survive the online deletion of their folder. The cases run at the same time and take about six minutes. Append one or more case names to run a subset.
 
+* `drive15-existing`, `drive15-new`, `drive15-placeholder` and `resume-drive15` check session uploads when Personal item responses omit the leading zero of the drive ID.
 * `invalid-name` creates a filename containing invalid UTF-8 while the monitor runs, then verifies a later valid upload.
 * `retry`, `online-rename`, `backup`, `session` and `folder-deleted` cover the original retry scenarios.
 * `fresh-backup` checks edits preserved during a delta request, including an excluded backup.

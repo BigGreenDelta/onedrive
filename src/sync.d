@@ -12692,10 +12692,20 @@ class SyncEngine {
 	}
 
 	private bool uploadTargetAtPath(JSONValue target, string driveId, string parentId, string filename) {
+		// Issue #3072: Personal can omit a leading zero. For upload identity,
+		// accept only that omission, never a substring of the default drive ID.
+		string normaliseDriveId(string id) {
+			if (appConfig.accountType == "personal" && id.length == 15) {
+				return "0" ~ id;
+			}
+			return id;
+		}
+
 		return isFileItem(target) && !("deleted" in target) && hasId(target) && !target["id"].str.empty &&
 			hasName(target) && target["name"].str == filename &&
 			hasParentReferenceId(target) && target["parentReference"]["id"].str == parentId &&
-			hasParentReferenceDriveId(target) && icmp(target["parentReference"]["driveId"].str, driveId) == 0;
+			hasParentReferenceDriveId(target) &&
+			icmp(normaliseDriveId(target["parentReference"]["driveId"].str), normaliseDriveId(driveId)) == 0;
 	}
 
 	// Success with a null target means a confirmed missing child. A missing
