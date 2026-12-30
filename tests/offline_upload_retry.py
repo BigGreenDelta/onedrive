@@ -5,9 +5,10 @@ Runs the real client in --monitor mode against a small Microsoft Graph stand-in.
 runs inside bubblewrap: no network except its own loopback, a read-only root filesystem and
 a temporary HOME, so no account, token or real data can be reached.
 
-Usage: python3 tests/offline_upload_retry.py [path to the onedrive binary] [--keep]
+Usage: python3 tests/offline_upload_retry.py [path to the onedrive binary] [case ...] [--keep]
 Needs: bwrap, openssl, curl-config (or CA_BUNDLE=<the CA file libcurl reads>). About 6 minutes:
-the shortest monitor interval the client accepts is 60 seconds.
+the shortest monitor interval the client accepts is 60 seconds. The cases run at the same time,
+each one with its own client and its own Microsoft Graph stand-in.
 """
 from __future__ import annotations
 
@@ -17,6 +18,7 @@ import os
 import re
 import shutil
 import signal
+import socket
 import ssl
 import subprocess
 import sys
@@ -24,6 +26,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -48,7 +51,11 @@ class Graph:
         self.content: dict[str, bytes] = {}
         self.changes: list[str] = []  # item ids in the order they changed
         self.requests: list[tuple[float, str, str]] = []
-        self.refused: list[tuple[str, str, int]] = []  # method, text in the path, HTTP status
+        # method, text in the path (or in "path Content-Range" for a fragment), HTTP status.
+        # Status 0 drops the connection without an answer.
+        self.refused: list[tuple[str, str, int]] = []
+        self.deleted: dict[str, dict] = {}
+        self.sessions: dict[str, dict] = {}
         self.unhandled: list[str] = []
         self.counter = 100
         self.items[ROOT] = {
@@ -59,7 +66,7 @@ class Graph:
         }
         self.changes.append(ROOT)
 
-    def put(self, parent: str, name: str, data: bytes | None) -> dict:
+    def put(self, parent: str, name: str, data: bytes | None, modified: str | None = None) -> dict:
         with self.lock:
             item = self.child(parent, name)
             self.counter += 1
@@ -67,7 +74,7 @@ class Graph:
                 item = {"id": f"0123456789ABCDEF!{self.counter}", "name": name}
             item.update({
                 "eTag": f"e{self.counter}", "cTag": f"c{self.counter}", "size": len(data or b""),
-                "fileSystemInfo": {"createdDateTime": now(), "lastModifiedDateTime": now()},
+                "fileSystemInfo": {"createdDateTime": now(), "lastModifiedDateTime": modified or now()},
                 "parentReference": {"driveId": DRIVE, "driveType": "personal", "id": parent, "path": "/drive/root:"},
             })
             if data is None:
@@ -79,6 +86,23 @@ class Graph:
             self.items[item["id"]] = item
             self.changes.append(item["id"])
             return item
+
+    def rename(self, key: str, name: str) -> None:
+        with self.lock:
+            self.counter += 1
+            self.items[key].update({"name": name, "eTag": f"e{self.counter}"})
+            self.changes.append(key)
+
+    def delete(self, key: str, report_children: bool = True) -> None:
+        """Delete an item and all below it. The change feed names the children too, or only the item."""
+        with self.lock:
+            item = self.items.pop(key)
+            self.deleted[key] = {"id": key, "name": item["name"], "parentReference": item["parentReference"],
+                                 "deleted": {"state": "deleted"}, **({"file": {}} if "file" in item else {"folder": {}})}
+            if report_children or item["parentReference"]["id"] not in self.deleted:
+                self.changes.append(key)
+            for child in [child for child, value in self.items.items() if value["parentReference"]["id"] == key]:
+                self.delete(child, report_children)
 
     def child(self, parent: str, name: str) -> dict | None:
         for item in self.items.values():
@@ -145,13 +169,18 @@ def handler(graph: Graph) -> type[BaseHTTPRequestHandler]:
 
         def dispatch(self, path: str, query: str, data: bytes) -> None:
             for method, text, status in graph.refused:
-                if self.command == method and text in path:
+                if self.command == method and text in f"{path} {self.headers.get('Content-Range', '')}":
+                    if status == 0:
+                        self.close_connection = True
+                        return self.connection.shutdown(socket.SHUT_RDWR)
                     return self.error(status, "invalidRequest", MALFORMED)
             if self.command == "HEAD":
                 return self.reply(200)
             if path.endswith("/oauth2/v2.0/token"):
                 return self.reply(200, {"token_type": "bearer", "expires_in": 86400, "access_token": "offline",
                                         "refresh_token": "offline", "scope": "Files.ReadWrite.All"})
+            if match := re.fullmatch(r"/upload/(\w+)", path):
+                return self.session(match[1], data)
             drive = {"id": DRIVE, "driveType": "personal",
                      "quota": {"total": 2**40, "used": 0, "remaining": 2**40, "deleted": 0, "state": "normal"}}
             path = path.removeprefix("/v1.0")
@@ -175,11 +204,11 @@ def handler(graph: Graph) -> type[BaseHTTPRequestHandler]:
                     graph.changes.append(item["id"])
                     return self.reply(200, item)
                 if rest == "" and self.command == "DELETE":
-                    del graph.items[item["id"]]
+                    graph.delete(item["id"])
                     return self.reply(204)
                 if rest == "/delta":
                     start = int(urllib.parse.parse_qs(query).get("token", ["0"])[0])
-                    changed = [graph.items[key] for key in dict.fromkeys(graph.changes[start:]) if key in graph.items]
+                    changed = [graph.items.get(key) or graph.deleted[key] for key in dict.fromkeys(graph.changes[start:])]
                     link = f"https://graph.microsoft.com/v1.0{base}/items/{ROOT}/delta?token={len(graph.changes)}"
                     return self.reply(200, {"value": changed, "@odata.deltaLink": link})
                 if rest == "/children" and self.command == "POST":
@@ -188,10 +217,38 @@ def handler(graph: Graph) -> type[BaseHTTPRequestHandler]:
                     return self.reply(200, graph.content[item["id"]])
                 if rest == "/content" and self.command == "PUT":
                     return self.reply(200, graph.put(item["parentReference"]["id"], item["name"], data))
+                if (match := re.fullmatch(r":/(.+):/createUploadSession", rest)) and self.command == "POST":
+                    graph.counter += 1
+                    key = f"s{graph.counter}"
+                    graph.sessions[key] = {"parent": item["id"], "name": match[1], "data": b"",
+                                           "modified": json.loads(data)["item"]["fileSystemInfo"]["lastModifiedDateTime"]}
+                    return self.reply(200, {"uploadUrl": f"https://graph.microsoft.com/upload/{key}", **self.progress(key)})
                 if (match := re.fullmatch(r":/(.+):/content", rest)) and self.command == "PUT":
                     return self.reply(201, graph.put(item["id"], match[1], data))
             graph.unhandled.append(f"{self.command} {self.path}")
             self.error(404, "itemNotFound", "Item not found")
+
+        def progress(self, key: str) -> dict:
+            return {"expirationDateTime": "2099-01-01T00:00:00Z",
+                    "nextExpectedRanges": [f"{len(graph.sessions[key]['data'])}-"]}
+
+        def session(self, key: str, data: bytes) -> None:
+            if key not in graph.sessions:
+                return self.error(404, "itemNotFound", "The upload session was not found")
+            session = graph.sessions[key]
+            if self.command == "GET":
+                return self.reply(200, self.progress(key))
+            if self.command == "DELETE":
+                del graph.sessions[key]
+                return self.reply(204)
+            start, total = re.fullmatch(r"bytes (\d+)-\d+/(\d+)", self.headers["Content-Range"]).groups()
+            if int(start) != len(session["data"]):
+                return self.error(416, "invalidRange", "The fragment does not follow the last one")
+            session["data"] += data
+            if len(session["data"]) < int(total):
+                return self.reply(202, self.progress(key))
+            del graph.sessions[key]
+            self.reply(201, graph.put(session["parent"], session["name"], session["data"], session["modified"]))
 
     return Handler
 
@@ -221,6 +278,14 @@ class Client:
             self.process.send_signal(signal.SIGTERM)
             self.process.wait(60)
             self.process = None
+
+    def kill(self) -> None:
+        self.process.kill()
+        self.process.wait()
+        self.process = None
+
+    def session_files(self) -> int:
+        return len(list(self.confdir.glob("session_upload.*")))
 
     def status(self) -> dict:
         try:
@@ -269,12 +334,16 @@ def next_cycle(client: Client) -> None:
         time.sleep(0.1)
 
 
-def scenario(client: Client, graph: Graph) -> None:
+def first_cycle(client: Client) -> None:
+    client.start()
+    wait_for(lambda: client.cycle().get("result") == "success", "first cycle succeeds", 60)
+
+
+def case_retry(client: Client, graph: Graph) -> None:
     docs = graph.put(ROOT, "docs", None)["id"]
     changed = graph.put(docs, "changed.txt", b"online version")["id"]
 
-    client.start()
-    wait_for(lambda: client.cycle().get("result") == "success", "first cycle succeeds", 60)
+    first_cycle(client)
     check((client.sync / "docs/changed.txt").read_bytes() == b"online version", "online file was downloaded")
 
     print("-- new and changed files are refused")
@@ -373,7 +442,175 @@ def scenario(client: Client, graph: Graph) -> None:
     check(client.unresolved() == 0, "no failed uploads left")
 
 
-def inside(binary: str, work: Path) -> int:
+def case_online_rename(client: Client, graph: Graph) -> None:
+    """A waiting file keeps waiting when the client moves it to follow an online rename."""
+    docs = graph.put(ROOT, "docs", None)["id"]
+    changed = graph.put(docs, "changed.txt", b"online version")["id"]
+    single = graph.put(ROOT, "single.txt", b"online version")["id"]
+    first_cycle(client)
+
+    graph.refused = [("GET", "/new.txt", 400), ("PUT", changed, 403), ("PUT", single, 403)]
+    (client.sync / "docs/new.txt").write_bytes(b"new file")
+    (client.sync / "docs/changed.txt").write_bytes(b"local version")
+    (client.sync / "single.txt").write_bytes(b"local version")
+    wait_for(lambda: client.unresolved() == 3, "three refused files are counted", 90)
+
+    print("-- the folder of two files and the third file itself are renamed online")
+    graph.rename(docs, "renamed")
+    graph.rename(single, "single-renamed.txt")
+    wait_for(lambda: (client.sync / "renamed/new.txt").exists() and (client.sync / "single-renamed.txt").exists(),
+             "the client applied both renames", 2 * INTERVAL)
+    next_cycle(client)
+    check(client.unresolved() == 3, f"all three still count ({client.unresolved()})")
+    check(client.cycle().get("result") == "partial_failure", f"cycle result: {client.cycle().get('result')}")
+
+    print("-- the refusal ends for the files in the folder")
+    graph.refused = [("PUT", single, 403)]
+    next_cycle(client)
+    check(graph.data("renamed/new.txt") == b"new file", "the new file was uploaded under its new path")
+    check(graph.data("renamed/changed.txt") == b"local version", "the changed file was uploaded under its new path")
+    check(client.unresolved() == 1, f"the renamed file still counts ({client.unresolved()})")
+
+    print("-- the client restarts and the last refusal ends")
+    client.stop()
+    graph.refused = []
+    client.start()
+    wait_for(lambda: graph.data("single-renamed.txt") == b"local version", "the renamed file was uploaded", 60)
+
+
+def case_backup(client: Client, graph: Graph) -> None:
+    """A waiting edit that the client keeps as a safeBackup copy waits under that name."""
+    docs = graph.put(ROOT, "docs", None)["id"]
+    newer = graph.put(docs, "newer.txt", b"online version")["id"]
+    deleted = graph.put(docs, "deleted.txt", b"online version")["id"]
+    first_cycle(client)
+
+    def backup(name: str) -> list[str]:
+        return [path.name for path in (client.sync / "docs").glob(f"{name}-*-safeBackup-0001.txt")]
+
+    graph.refused = [("PUT", newer, 403), ("PUT", deleted, 403), ("GET", "safeBackup", 400)]
+    (client.sync / "docs/newer.txt").write_bytes(b"local edit 1")
+    (client.sync / "docs/deleted.txt").write_bytes(b"local edit 2")
+    wait_for(lambda: client.unresolved() == 2, "two refused files are counted", 90)
+
+    print("-- one file gets a newer version online, the other one is deleted online")
+    graph.put(docs, "newer.txt", b"newer online version", "2099-01-01T00:00:00Z")
+    graph.delete(deleted)
+    wait_for(lambda: backup("newer") and backup("deleted"), "the client kept both edits as backup copies", 2 * INTERVAL)
+    next_cycle(client)
+    check(client.unresolved() == 2, f"both edits still count ({client.unresolved()})")
+    check(client.cycle().get("result") == "partial_failure", f"cycle result: {client.cycle().get('result')}")
+
+    print("-- the refusal ends")
+    graph.refused = []
+    next_cycle(client)
+    check(graph.data(f"docs/{backup('newer')[0]}") == b"local edit 1", "the first backup copy was uploaded")
+    check(graph.data(f"docs/{backup('deleted')[0]}") == b"local edit 2", "the second backup copy was uploaded")
+    check(graph.data("docs/newer.txt") == b"newer online version", "the newer online version is still online")
+    check((client.sync / "docs/newer.txt").read_bytes() == b"newer online version", "the newer online version is local as well")
+    check(graph.data("docs/deleted.txt") is None, "the deleted file stays deleted")
+    check(client.unresolved() == 0, "no failed uploads left")
+
+
+def case_session(client: Client, graph: Graph) -> None:
+    """A refused upload session is not resumed later, an interrupted one is."""
+    docs = graph.put(ROOT, "docs", None)["id"]
+    first_cycle(client)
+    old, newer, other = (os.urandom(11_000_000) for _ in range(3))
+
+    print("-- the second fragment of a large file is refused")
+    graph.refused = [("PUT", " bytes 10485760-", 400)]
+    (client.sync / "docs/large.bin").write_bytes(old)
+    wait_for(lambda: client.unresolved() == 1, "the refused file is counted", 90)
+    next_cycle(client)
+    check(client.unresolved() == 1, "the refused file still counts after another try")
+    left_online, left_local = len(graph.sessions), client.session_files()
+    graph.refused = []
+    next_cycle(client)
+    check(graph.data("docs/large.bin") == old, "the file was uploaded once the refusal ended")
+    check(client.unresolved() == 0, "no failed uploads left")
+
+    print("-- the file gets a newer version online while the client is stopped")
+    client.stop()
+    graph.put(docs, "large.bin", newer, "2099-01-01T00:00:00Z")
+    first_cycle(client)
+    check(graph.data("docs/large.bin") == newer, "the newer version is still online")
+    check((client.sync / "docs/large.bin").read_bytes() == newer, "the newer version was downloaded")
+    check((left_online, left_local) == (0, 0), f"no refused session was left (online {left_online}, local {left_local})")
+
+    print("-- the connection drops in the middle of an upload, then the client is killed")
+    graph.refused = [("PUT", " bytes 10485760-", 0)]
+    (client.sync / "docs/other.bin").write_bytes(other)
+    wait_for(lambda: len(graph.attempts("PUT", "/upload/")) and any(len(session["data"]) for session in graph.sessions.values()),
+             "the first fragment was accepted", 90)
+    time.sleep(5)
+    check(client.session_files() == 1 and len(graph.sessions) == 1, "the interrupted session is kept")
+    client.kill()
+    graph.refused = []
+    restarted = time.time()
+    client.start()
+    wait_for(lambda: graph.data("docs/other.bin") == other, "the file was uploaded after the restart", 60)
+    check(not graph.attempts("POST", "createUploadSession", restarted), "in the session that was interrupted")
+
+
+def case_folder_deleted(client: Client, graph: Graph) -> None:
+    """Files that exist only locally survive the online deletion of their folder."""
+    folders = {name: graph.put(ROOT, name, None)["id"] for name in ("first", "second")}
+    changed = []
+    for folder in folders.values():
+        graph.put(folder, "online.txt", b"online version")
+        changed.append(graph.put(folder, "changed.txt", b"online version")["id"])
+        graph.put(graph.put(folder, "sub", None)["id"], "online.txt", b"online version")
+    first_cycle(client)
+
+    # The kept edits are new files once their folder is gone, so refuse them in both forms
+    graph.refused = [("GET", "/new.txt", 400), ("GET", "/changed", 400), *(("PUT", key, 403) for key in changed)]
+    for name in folders:
+        (client.sync / name / "new.txt").write_bytes(b"new file")
+        (client.sync / name / "sub/new.txt").write_bytes(b"new file")
+        (client.sync / name / "changed.txt").write_bytes(b"local version")
+        (client.sync / name / "excluded.tmp").write_bytes(b"never uploaded")
+    wait_for(lambda: client.unresolved() == 6, "six refused files are counted", 90)
+
+    print("-- both folders are deleted online, one is reported with its children and one without")
+    graph.delete(folders["first"])
+    graph.delete(folders["second"], report_children=False)
+    wait_for(lambda: not any((client.sync / name / "online.txt").exists() for name in folders),
+             "the client applied the deletion", 2 * INTERVAL)
+    next_cycle(client)
+
+    def local(name: str) -> dict[str, bytes]:
+        return {str(path.relative_to(client.sync / name)): path.read_bytes()
+                for path in (client.sync / name).rglob("*") if path.is_file()}
+
+    for name in folders:
+        files = local(name)
+        print("        local files:", sorted(files))
+        check(files.get("new.txt") == b"new file" and files.get("sub/new.txt") == b"new file", f"the new files in '{name}' were kept")
+        check(b"local version" in files.values(), f"the local edit in '{name}' was kept")
+        check(len(files) == 3, f"everything else in '{name}' was removed")
+    check(client.unresolved() == 6, f"all six still count ({client.unresolved()})")
+
+    print("-- the refusal ends")
+    graph.refused = []
+    next_cycle(client)
+    for name in folders:
+        for path, data in local(name).items():
+            check(graph.data(f"{name}/{path}") == data, f"{name}/{path} was uploaded")
+        check(graph.data(f"{name}/online.txt") is None, f"the deleted file in '{name}' stays deleted")
+    check(client.unresolved() == 0, "no failed uploads left")
+
+
+CASES = {
+    "retry": case_retry,
+    "online-rename": case_online_rename,
+    "backup": case_backup,
+    "session": case_session,
+    "folder-deleted": case_folder_deleted,
+}
+
+
+def inside(binary: str, work: Path, case: str) -> int:
     graph = Graph()
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(work / "cert.pem", work / "key.pem")
@@ -383,7 +620,7 @@ def inside(binary: str, work: Path) -> int:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     client = Client(binary, work)
     try:
-        scenario(client, graph)
+        CASES[case](client, graph)
     except Failure:
         print("\n--- last status ---\n" + json.dumps(client.status(), indent=2))
         print("--- end of the client log ---\n" + "\n".join(client.log.read_text(errors="replace").splitlines()[-60:]))
@@ -396,12 +633,7 @@ def inside(binary: str, work: Path) -> int:
     return 0
 
 
-def main() -> int:
-    arguments = [argument for argument in sys.argv[1:] if argument != "--keep"]
-    if arguments and arguments[0] == "--inside":
-        return inside(arguments[1], Path(arguments[2]))
-
-    binary = str(Path(arguments[0] if arguments else Path(__file__).parent.parent / "onedrive").resolve())
+def run(binary: str, case: str) -> int:
     bundle = os.environ.get("CA_BUNDLE") or subprocess.check_output(["curl-config", "--ca"], text=True).strip()
     work = Path(tempfile.mkdtemp(prefix="onedrive-offline-"))
     try:
@@ -411,18 +643,35 @@ def main() -> int:
                         "-keyout", str(work / "key.pem"), "-out", str(work / "cert.pem")],
                        check=True, capture_output=True)
         (work / "hosts").write_text("127.0.0.1 localhost " + " ".join(HOSTS) + "\n")
-        return subprocess.run([
+        result = subprocess.run([
             "bwrap", "--unshare-all", "--unshare-user", "--uid", "0", "--gid", "0", "--cap-add", "CAP_NET_BIND_SERVICE", "--die-with-parent",
             "--ro-bind", "/", "/", "--dev", "/dev", "--proc", "/proc", "--tmpfs", "/run", "--bind", str(work), str(work),
             "--ro-bind", str(work / "hosts"), "/etc/hosts",
             "--ro-bind", str(work / "cert.pem"), os.path.realpath(bundle),
             "--clearenv", "--setenv", "HOME", str(work), "--setenv", "PATH", "/usr/bin:/bin", "--chdir", str(work),
-            sys.executable, "-u", str(Path(__file__).resolve()), "--inside", binary, str(work)]).returncode
+            sys.executable, "-u", str(Path(__file__).resolve()), "--inside", binary, str(work), case],
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        print(f"\n=== {case} ===\n{result.stdout}", end="", flush=True)
+        return result.returncode
     finally:
         if "--keep" in sys.argv:
-            print("Kept:", work)
+            print(f"Kept: {work} ({case})")
         else:
             shutil.rmtree(work)
+
+
+def main() -> int:
+    arguments = [argument for argument in sys.argv[1:] if argument != "--keep"]
+    if arguments and arguments[0] == "--inside":
+        return inside(arguments[1], Path(arguments[2]), arguments[3])
+
+    cases = [argument for argument in arguments if argument in CASES] or list(CASES)
+    paths = [argument for argument in arguments if argument not in CASES]
+    binary = str(Path(paths[0] if paths else Path(__file__).parent.parent / "onedrive").resolve())
+    with ThreadPoolExecutor(len(cases)) as pool:
+        results = dict(zip(cases, pool.map(lambda case: run(binary, case), cases)))
+    print("\n" + "\n".join(f"{'PASS' if code == 0 else 'FAILED'}  {case}" for case, code in results.items()))
+    return max(results.values())
 
 
 if __name__ == "__main__":
