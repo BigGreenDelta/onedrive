@@ -17694,11 +17694,16 @@ class SyncEngine {
 		JSONValue sessionFileData;
 		OneDriveApi validateUploadSessionFileDataApiInstance;
 
-		// Try and read the text from the session file as a JSON array
+		// Read the saved session as a JSON object
 		try {
 			if (getSize(sessionFilePath) > 0) {
 				// There is data to read in
 				sessionFileData = readText(sessionFilePath).parseJSON();
+				// A valid JSON scalar or array is not a session. Object lookups
+				// would throw before the caller could retire the damaged file.
+				if (sessionFileData.type != JSONType.object) {
+					return false;
+				}
 			} else {
 				// No data to read in - invalid file
 				if (debugLogging) {addLogEntry("SESSION-RESUME: Invalid JSON file: " ~ sessionFilePath, ["debug"]);}
@@ -17741,7 +17746,7 @@ class SyncEngine {
 		}
 
 		// Does the file we wish to resume uploading exist locally still?
-		if ("localPath" in sessionFileData) {
+		if (hasLocalPath(sessionFileData) && !sessionFileData["localPath"].str.empty) {
 			string sessionLocalFilePath = sessionFileData["localPath"].str;
 			if (debugLogging) {addLogEntry("SESSION-RESUME: sessionLocalFilePath: " ~ sessionLocalFilePath, ["debug"]);}
 
@@ -17836,7 +17841,7 @@ class SyncEngine {
 		}
 
 		// Check the session data for expirationDateTime
-		if ("expirationDateTime" in sessionFileData) {
+		if (("expirationDateTime" in sessionFileData) && sessionFileData["expirationDateTime"].type == JSONType.string) {
 			SysTime expiration;
 			string expirationTimestamp;
 			expirationTimestamp = strip(sessionFileData["expirationDateTime"].str);
@@ -17886,7 +17891,7 @@ class SyncEngine {
 		}
 
 		// Check the online upload status, using the uloadURL in sessionFileData
-		if ("uploadUrl" in sessionFileData) {
+		if (hasUploadURL(sessionFileData) && !sessionFileData["uploadUrl"].str.empty) {
 			JSONValue response;
 
 			try {

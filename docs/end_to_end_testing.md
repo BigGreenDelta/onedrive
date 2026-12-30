@@ -178,6 +178,7 @@ Where the objective is already covered, prefer adding a named scenario with expl
 * `resume-rename`, `resume-move`, `offline-rename` and `offline-move` verify that edits follow the original item before a subsequent online deletion.
 * The `resume-etag` and `resume-placeholder` cases simulate metadata changes and zero-byte files at session creation. They also exercise replacement with a server that enforces `If-Match`, including placeholders that survive cancellation.
 * `expiry-edit` and `expiry-placeholder-edit` check that a concurrent online edit prevents replacement of an expired session.
+* The `damaged-*` cases restart twice with a non-object session or a non-text local path. They check cleanup and preservation of both edits.
 * `resume-error`, `resume-bad-404` and `resume-legacy` check that an unverified session is discarded.
 * `resume-unchanged`, `resume-new`, `resume-replace-403` and `resume-replace-404` check that an unchanged destination allows recovery with the saved URL.
 

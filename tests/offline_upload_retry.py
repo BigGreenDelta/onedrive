@@ -615,6 +615,32 @@ def interrupt_upload(client: Client, graph: Graph, path: Path, local: bytes, rep
     return key
 
 
+def case_damaged(client: Client, graph: Graph, damage: str) -> None:
+    docs = graph.put(ROOT, "docs", None)["id"]
+    graph.put(docs, "large.bin", b"baseline", "2020-01-01T00:00:00Z")
+    first_cycle(client)
+    path = client.sync / "docs/large.bin"
+    local = os.urandom(11_000_000)
+    key = interrupt_upload(client, graph, path, local)
+    state, = client.confdir.glob("session_upload.*")
+    saved = json.loads(state.read_text())
+    damaged = {"list": [], "null": None, "path-int": {**saved, "localPath": 5},
+               "path-null": {**saved, "localPath": None}}
+    state.write_text(json.dumps(damaged[damage]))
+    graph.put(docs, path.name, b"online edit", "2099-01-01T00:00:00Z")
+    restart = time.time()
+    for attempt in (1, 2):
+        client.start()
+        wait_for(lambda: client.process.poll() is not None or client.cycle().get("result") == "success",
+                 f"startup {attempt} returned a result", 60)
+        check(client.process.poll() is None and client.session_files() == 0, "running without damaged session state")
+        client.stop()
+        check(not graph.attempts("PUT", f"/upload/{key}", restart), "no resumed fragment")
+        check(graph.data("docs/large.bin") == path.read_bytes() == b"online edit", "online edit retained")
+        backups = list(path.parent.glob("large-*-safeBackup-*.bin"))
+        check(len(backups) == 1 and backups[0].read_bytes() == local, "interrupted edit preserved")
+
+
 def case_expiry_edit(client: Client, graph: Graph, placeholder: bool) -> None:
     """A replacement cannot adopt an edit made while the old URL was in use."""
     docs = graph.put(ROOT, "docs", None)["id"]
@@ -857,6 +883,8 @@ CASES = {
        for mode in ("resume", "offline") for action in ("rename", "move")},
     "expiry-edit": lambda client, graph: case_expiry_edit(client, graph, False),
     "expiry-placeholder-edit": lambda client, graph: case_expiry_edit(client, graph, True),
+    **{f"damaged-{damage}": lambda client, graph, damage=damage: case_damaged(client, graph, damage)
+       for damage in ("list", "null", "path-int", "path-null")},
     "denied": case_denied,
     "fresh-backup": case_fresh_backup,
     "folder-deleted": case_folder_deleted,
